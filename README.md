@@ -27,13 +27,7 @@ winget install --id astral-sh.uv -e
 uv sync --directory C:\tools\wps-table-mcp
 ```
 
-3. 登记到你用的 AI 工具。支持命令行登记的：
-
-```powershell
-claude mcp add --scope user wps-table '--' uv run --directory C:\tools\wps-table-mcp python -m wps_table_mcp
-```
-
-别的支持 MCP 的工具，在它的配置里加上：
+3. 登记到你用的 AI 工具：在它的 MCP 配置里加上
 
 ```json
 {
@@ -46,11 +40,7 @@ claude mcp add --scope user wps-table '--' uv run --directory C:\tools\wps-table
 }
 ```
 
-4. 看到 `wps-table … Connected` 就好了
-
-```powershell
-claude mcp list
-```
+4. 重启 AI 工具，在它的 MCP 列表里看到 `wps-table` 已连接就好了
 
 如果原来装了 wps-mcp，建议停用，免得 AI 用错工具。
 
