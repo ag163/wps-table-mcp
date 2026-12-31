@@ -1,0 +1,902 @@
+"""打开、查看、写入、增删行列、排序、工作表、格式、保存。"""
+
+import os
+import re
+import shutil
+import tempfile
+from collections import Counter
+from datetime import datetime
+from typing import Annotated, Any, Literal
+
+from pydantic import Field
+
+from .engine import norm
+from .grid import (TOTAL, addr, box, check_name, column_of, errors, extent, few, formula_grid, grid, hidden_rows,
+                   new_errors, refs, runs, span, stretch, titles)
+from .registry import Path_, Rng, Row, Sheet, tool
+from .values import (ERRORS, TableError, a1, col_index, col_name, from_wps, is_id_column, parse_date, parse_number, parse_range, plain, to_cell)
+from .structure import names, tables
+from .view import dropdowns
+from .visual import objects, pivots
+
+_range = range  # 工具参数里也叫 range，留一个原来的
+ABOVE = re.compile(r"(?<![!\w\]])R(?:\[-?\d+\]|\d+)?C(?:\[-?\d+\]|\d+)?:R\[-\d+\]C")  # 汇总上面各行的公式
+
+
+def is_date_format(nf) -> bool:
+    return isinstance(nf, str) and bool(re.search(r"[yd年月日]|h:|:s", re.sub(r'"[^"]*"|\[[^\]]*\]', "", nf), re.I))
+
+
+# ---------- 打开与查看 ----------
+
+def overview(b) -> dict:
+    out = {"path": b.path, "read_only": b.read_only, "sheets": []}
+    for ws in b.wb.Sheets:
+        try:
+            r, c = extent(ws)
+        except AttributeError:
+            out["sheets"].append({"name": ws.Name, "note": "图表页，不是工作表"})
+            continue
+        s = {"name": ws.Name, "size": f"{r}行×{c}列"}
+        if ws.Visible != -1:
+            s["hidden"] = True
+        if ws.ProtectContents:
+            s["protected"] = True
+        out["sheets"].append(s)
+    if links := b.wb.LinkSources(1):
+        out["external_links"] = list(links)
+    if n := names(b.wb):
+        out["names"] = n
+    if b.wb.HasVBProject:
+        out["macros"] = "带宏，本服务不会运行它"
+    if e := errors(b.wb):
+        out["formula_errors"] = {k: few(v) for k, v in e.items()}
+    return out
+
+
+@tool()
+def open_book(ctx, path: Path_, read_only: Annotated[bool, Field(description="只看不改时用；用户自己正开着这个文件时也要用")] = False) -> dict:
+    """打开表格，列出有哪些工作表、外部链接、公式错误。处理任何表格都先调用它。"""
+    return overview(ctx.book(path, read_only))
+
+
+@tool("save")
+def create_book(ctx, path: Path_, sheet: Annotated[str, Field(description="第一张工作表的名字")]) -> dict:
+    """新建一个空白表格文件。文件已存在时会拒绝。"""
+    return overview(ctx.create(path, sheet))
+
+
+@tool()
+def inspect_sheet(ctx, path: Path_, sheet: Sheet,
+                  header_row: Annotated[int | None, Field(description="标题在第几行；不写就自动猜")] = None) -> dict:
+    """体检一张工作表：标题行、每列是什么内容、隐藏行列、合并单元格、公式错误、数字存成文本、合计漏行。改表之前先看一遍。"""
+    b, ws = ctx.sheet(path, sheet)
+    last_r, last_c = extent(ws)
+    vals, fs = formula_grid(ws)
+    shown = grid(box(ws, 1, 1, last_r, last_c), "Value")
+    if header_row is None:
+        width = [sum(isinstance(v, str) and bool(v.strip()) for v in row) for row in vals[:20]]
+        header_row = width.index(max(width)) + 1 if any(width) else 1
+    out = {"sheet": sheet, "used": f"A1:{a1(last_r, last_c)}", "header_row": header_row}
+    cols, heads = {}, titles(ws, header_row, 1, last_c) if header_row <= last_r else [None] * last_c
+    for c in range(last_c):
+        kinds, odd, texts = Counter(), [], []
+        for r in range(header_row, last_r):
+            v = vals[r][c]
+            if v is None or v == "":
+                continue
+            if fs[r][c]:
+                kinds["公式"] += 1
+            elif isinstance(v, str):
+                kinds["文本"] += 1
+                texts.append(v)
+                if parse_number(v):
+                    odd.append(a1(r + 1, c + 1))
+            else:
+                kinds["日期" if isinstance(shown[r][c], datetime) else "数字"] += 1
+        head = heads[c]
+        if kinds or head:
+            cols[col_name(c + 1)] = {"title": from_wps(head)} | dict(kinds)
+            if odd and not is_id_column([head], texts):
+                cols[col_name(c + 1)]["数字存成文本"] = few(odd, 5)
+    out["columns"] = cols
+    if h := hidden_rows(ws, 1, last_r):
+        out["hidden_rows"] = runs(h)
+    if h := span(ws, 1, 1, 1, last_c, "col"):
+        out["hidden_columns"] = [f"{col_name(t[1])}:{col_name(t[3])}" for t in h]
+    if m := span(ws, 1, 1, last_r, last_c, "merge", 100):
+        out["merged"] = few(map(addr, m), 40)
+    if ws.AutoFilterMode:
+        out["filter"] = ws.AutoFilter.Range.Address.replace("$", "") + ("（正在筛选）" if ws.FilterMode else "")
+    if ws.ProtectContents:
+        out["protected"] = True
+    if d := dropdowns(ws):
+        out["dropdowns"] = d
+    out |= objects(ws)
+    if t := tables(ws):
+        out["tables"] = t
+    if e := errors(b.wb).get(sheet):
+        out["formula_errors"] = few(e)
+    if t := [a1(r + 1, c + 1) for r, row in enumerate(vals) for c, v in enumerate(row) if isinstance(v, str) and TOTAL.search(v)]:
+        out["total_labels"] = few(t)
+    missed = []
+    for r, row in enumerate(fs):
+        for c, f in enumerate(row):
+            if not f or not re.match(r"=SUM\(", f, re.I):
+                continue
+            for name, _, c1, r2, c2, rng in refs(f, sheet):
+                gap = [a1(k + 1, c + 1) for k in range(r2, r) if type(vals[k][c]) is float and not fs[k][c]]
+                if rng and name == sheet and c1 == c2 == c + 1 and r2 < r and gap:
+                    missed.append(f"{a1(r + 1, c + 1)} {f} 没算到 {'、'.join(gap[:5])}")
+    if missed:
+        out["totals_missing_rows"] = few(missed)
+    return out
+
+
+@tool()
+def read_range(ctx, path: Path_, sheet: Sheet, range: Rng,
+               formulas: Annotated[bool, Field(description="true 时公式格显示公式本身，否则显示算出来的值")] = False,
+               max_cells: Annotated[int, Field(description="最多返回多少格", ge=1, le=20000)] = 4000) -> dict:
+    """读一块区域。日期返回成 2026-12-29，隐藏行会标出来，没读完会写明从哪接着读。"""
+    _, ws = ctx.sheet(path, sheet)
+    last_r, last_c = extent(ws)
+    r1, c1, r2, c2 = parse_range(range, last_r, last_c)
+    end_r, c2 = min(r2, max(last_r, r1)), min(c2, max(last_c, c1))
+    width = c2 - c1 + 1
+    stop = min(end_r, r1 + max(max_cells // width, 1) - 1)
+    rng = box(ws, r1, c1, stop, c2)
+    vals, shown = grid(rng), grid(rng, "Value")
+    fs = grid(rng, "Formula") if formulas else None
+    rows = {}
+    for i, row in enumerate(vals):
+        line = [from_wps(v, shown[i][j]) for j, v in enumerate(row)]
+        if fs:
+            line = [f if isinstance(f, str) and f.startswith("=") and f != row[j] else line[j] for j, f in enumerate(fs[i])]
+        while line and line[-1] is None:
+            line.pop()
+        if line:
+            rows[r1 + i] = line
+    out = {"range": f"{a1(r1, c1)}:{a1(stop, c2)}", "first_column": col_name(c1), "rows": rows}
+    if h := hidden_rows(ws, r1, stop):
+        out["hidden_rows"] = runs(h)
+    if m := span(ws, r1, c1, stop, c2, "merge", 40):
+        out["merged"] = few(map(addr, m), 40)
+    if stop < end_r:
+        out["truncated"] = f"还没读完，共到第 {end_r} 行，接着读 {a1(stop + 1, c1)}:{a1(end_r, c2)}"
+    return out
+
+
+# ---------- 写入 ----------
+
+def blocks(cells) -> list[list[int]]:
+    """把零散的格子拼成大块 [行1, 列1, 行2, 列2]，一块写一次。"""
+    lines = {}
+    for r, c in sorted(cells):
+        segs = lines.setdefault(r, [])
+        if segs and segs[-1][1] == c - 1:
+            segs[-1][1] = c
+        else:
+            segs.append([c, c])
+    out, live = [], {}
+    for r, segs in lines.items():
+        nxt = {}
+        for a, z in segs:
+            k = live.get((a, z))
+            if k is not None and out[k][2] == r - 1 and r - out[k][0] < 5000:
+                out[k][2] = r
+            else:
+                k = len(out)
+                out.append([r, a, r, z])
+            nxt[a, z] = k
+        live = nxt
+    return out
+
+
+def same_format(ws, t, bo, c):
+    """一列里数字格式相同的各段 (行1, 行2, 格式)"""
+    stack = [(t, bo)]
+    while stack:
+        a, z = stack.pop()
+        nf = box(ws, a, c, z, c).NumberFormat
+        if nf or a == z:
+            yield a, z, nf
+        else:
+            mid = (a + z) // 2
+            stack += [(mid + 1, z), (a, mid)]
+
+
+def put(ctx, b, ws, items: dict, overwrite_formulas: bool, notes: list[str]) -> dict:
+    """items: {(行,列): Cell}。先全部检查，再写，写完读回来核对。"""
+    if not items:
+        raise TableError("没有要写的内容")
+    r1, r2 = min(r for r, _ in items), max(r for r, _ in items)
+    c1, c2 = min(c for _, c in items), max(c for _, c in items)
+    if r2 > ws.Rows.Count or c2 > ws.Columns.Count:
+        raise TableError("超出这个文件能放的行数或列数")
+    area = box(ws, r1, c1, r2, c2)
+    old, fs = grid(area), grid(area, "Formula")
+    hit = [a1(r, c) for r, c in items if isinstance(f := fs[r - r1][c - c1], str) and f.startswith("=") and f != old[r - r1][c - c1]]
+    if hit and not overwrite_formulas:
+        raise TableError(f"这些格子里是公式，没有写：{'、'.join(few(hit))}。确实要盖掉公式时用 overwrite_formulas=true。")
+    if area.MergeCells is not False:
+        for t, le, bo, ri in span(ws, r1, c1, r2, c2, "merge", 10**9):
+            bad = [a1(r, c) for r, c in items if t <= r <= bo and le <= c <= ri and (r, c) != (t, le)]
+            if bad:
+                raise TableError(f"{'、'.join(bad)} 在合并单元格 {addr((t, le, bo, ri))} 里，内容要写到左上角 {a1(t, le)}。")
+    was = grid(area, "Value")
+    replaced = [f"{a1(r, c)} 原来是 {from_wps(old[r - r1][c - c1], was[r - r1][c - c1])}" for r, c in items if old[r - r1][c - c1] not in (None, "")]
+    if h := set(hidden_rows(ws, r1, r2)) & {r for r, _ in items}:
+        notes.append(f"写到了隐藏行：{'、'.join(runs(sorted(h)))}")
+
+    ctx.begin(b)
+    # 按「同几列、连续几行」拼成大块一起写
+    parts = blocks(items)
+    for t, le, bo, ri in parts:
+        for c in range(le, ri + 1):
+            kinds = {items[r, c].kind for r in range(t, bo + 1)}
+            if kinds == {"text"}:
+                continue
+            for top, end, nf in same_format(ws, t, bo, c):  # 文本格式的格子写数字会变成文本，先改回常规
+                if nf != "@":
+                    continue
+                rows = [r for r in range(top, end + 1) if items[r, c].kind != "text"]
+                for cell in [box(ws, top, c, end, c)] if len(rows) == end - top + 1 else [ws.Range(a1(r, c)) for r in rows]:
+                    cell.NumberFormat = "General"
+        data = tuple(tuple(items[r, c].native() for c in range(le, ri + 1)) for r in range(t, bo + 1))
+        # 用 Formula 写而不用 Value2：后者会让 WPS 自作主张把同一张表里的超级表撑大，还会弄丢公式
+        box(ws, t, le, bo, ri).Formula = data if len(data) > 1 or len(data[0]) > 1 else data[0][0]
+        for c in range(le, ri + 1):
+            dates = [r for r in range(t, bo + 1) if items[r, c].kind == "date"]
+            nf = box(ws, t, c, bo, c).NumberFormat if dates else None
+            if dates and nf and len(dates) == bo - t + 1 and not is_date_format(nf):
+                box(ws, t, c, bo, c).NumberFormat = "yyyy-mm-dd" if all(items[r, c].value % 1 == 0 for r in dates) else "yyyy-mm-dd hh:mm"
+            elif dates and not is_date_format(nf):
+                for r in dates:
+                    if not is_date_format(ws.Range(a1(r, c)).NumberFormat):
+                        ws.Range(a1(r, c)).NumberFormat = "yyyy-mm-dd" if items[r, c].value == int(items[r, c].value) else "yyyy-mm-dd hh:mm"
+    ctx.calc()
+
+    now, nfs = grid(area), grid(area, "Formula")
+    bad, results = [], {}
+    for (r, c), cell in items.items():
+        v, f = now[r - r1][c - c1], nfs[r - r1][c - c1]
+        if cell.kind == "formula":
+            results[a1(r, c)] = from_wps(v)
+            ok = isinstance(f, str) and f.startswith("=") and f != v
+        elif cell.kind == "text":
+            ok = (v or "") == cell.value.replace("\r\n", "\n")
+        else:
+            ok = v == cell.value
+        if not ok:
+            bad.append(a1(r, c))
+    for (r, c), cell in list(items.items())[:500]:  # 像数字、日期的文字提醒一声；上一格也是这样的文字就不用提醒
+        if cell.kind == "text" and (parse_number(cell.value) or parse_date(cell.value)):
+            up = ws.Range(a1(r - 1, c)).Value2 if r > 1 else None
+            if not (isinstance(up, str) and (parse_number(up) or parse_date(up) or is_id_column([up], [up]))):
+                notes.append(f"{a1(r, c)} 的 {cell.value!r} 按文字写入，不参与计算；要当数字请去掉引号，要当日期请用 {{\"date\": \"...\"}}")
+    if len(items) <= 500 and (wrong := [a1(r, c) for r, c in items if ws.Range(a1(r, c)).Validation.Value is False]):
+        notes.append(f"{'、'.join(few(wrong))} 填的内容不符合这一格的下拉选项或填写限制，请核对")
+    out = {"written": len(items), "range": addr((r1, c1, r2, c2))}
+    if bad:
+        out["mismatch"] = f"这些格子写完读回来不一样，请检查：{'、'.join(few(bad))}"
+    if results:
+        out["formula_results"] = dict(list(results.items())[:20])
+        if e := [k for k, v in results.items() if isinstance(v, str) and v in ERRORS.values()]:
+            out["formula_errors"] = few(e)
+    if replaced:
+        out["replaced"] = few(replaced)
+    if notes:
+        out["notes"] = few(notes)
+    out["unsaved"] = True
+    return out
+
+
+VALUE = "数字直接写；文字加引号；编号、证件号、班级 3-1 按文字写；公式 {\"formula\":\"=B2*C2\"}；日期 {\"date\":\"2026-12-29\"}；null 表示不动这一格"
+
+
+@tool("write")
+def write_range(ctx, path: Path_, sheet: Sheet, start: Annotated[str, Field(description="左上角单元格，如 A2")],
+                rows: Annotated[list[Row], Field(description=f"一行一个列表。{VALUE}")],
+                overwrite_formulas: bool = False) -> dict:
+    """从某一格开始写一片连续内容，原来的格式不变。"""
+    b, ws = ctx.sheet(path, sheet, True)
+    r0, c0, *_ = parse_range(start, 1, 1)
+    notes = []
+    items = {(r0 + i, c0 + j): cell for i, row in enumerate(rows) for j, v in enumerate(row)
+             if (cell := to_cell(v, a1(r0 + i, c0 + j), notes))}
+    return put(ctx, b, ws, items, overwrite_formulas, notes)
+
+
+@tool("write")
+def fill_cells(ctx, path: Path_, sheet: Sheet,
+               cells: Annotated[dict[str, Any], Field(description=f'要填的格子，如 {{"C5":1200,"D5":"李老师"}}。{VALUE}')],
+               overwrite_formulas: bool = False) -> dict:
+    """填模板里零散的格子（含合并单元格的左上角），原来的格式不变。"""
+    b, ws = ctx.sheet(path, sheet, True)
+    notes, items = [], {}
+    for k, v in cells.items():
+        r, c, r2, c2 = parse_range(k, 1, 1)
+        if (r, c) != (r2, c2):
+            raise TableError(f"{k} 不是单个格子")
+        if cell := to_cell(v, a1(r, c), notes):
+            items[r, c] = cell
+    return put(ctx, b, ws, items, overwrite_formulas, notes)
+
+
+@tool("write")
+def fix_text_numbers(ctx, path: Path_, sheet: Sheet, range: Rng) -> dict:
+    """把存成文本的数字转成真正的数字，让求和能算进去。学号、证件号这类编号不会动，认不出的列出来。"""
+    b, ws = ctx.sheet(path, sheet, True)
+    r1, c1, r2, c2 = parse_range(range, *extent(ws))
+    rng = box(ws, r1, c1, r2, c2)
+    vals, fs = grid(rng), grid(rng, "Formula")
+    column, last = {}, extent(ws)[0]
+    for c in _range(c1, c2 + 1):  # 看整列：同列有 01，或标题是手机号，就都是编号，不能转
+        texts = [row[0] if isinstance(row[0], str) else "" for row in grid(box(ws, 1, c, last, c))]
+        column[c] = is_id_column(texts[max(r1 - 4, 0):r1], texts)
+    todo, left = {}, []
+    for i, row in enumerate(vals):
+        for j, v in enumerate(row):
+            if not isinstance(v, str) or not v.strip() or (fs[i][j] != v and str(fs[i][j]).startswith("=")):
+                continue
+            n = parse_number(v)
+            if n and not column[c1 + j]:
+                todo[r1 + i, c1 + j] = n
+            else:
+                left.append(f"{a1(r1 + i, c1 + j)} {v}")
+    if todo:
+        ctx.begin(b)
+    # 同一列里挨着的、同是（或同不是）百分比的，合成一段一起写
+    parts = []
+    for (r, c), (n, pct) in sorted(todo.items(), key=lambda x: (x[0][1], x[0][0])):
+        p = parts[-1] if parts else None
+        if p and p[1] == c and p[0] + len(p[3]) == r and p[2] == pct and len(p[3]) < 5000:
+            p[3].append(float(n))
+        else:
+            parts.append((r, c, pct, [float(n)]))
+    for r, c, pct, nums in parts:
+        part = box(ws, r, c, r + len(nums) - 1, c)
+        for top, end, nf in same_format(ws, r, r + len(nums) - 1, c):
+            if pct and "%" not in nf:
+                box(ws, top, c, end, c).NumberFormat = "0.00%"
+            elif nf == "@":
+                box(ws, top, c, end, c).NumberFormat = "General"
+        part.Formula = tuple((x,) for x in nums) if len(nums) > 1 else nums[0]
+    ctx.calc()
+    now = grid(rng)
+    bad = [a1(r, c) for (r, c), (n, _) in todo.items() if now[r - r1][c - c1] != float(n)]
+    out = {"converted": len(todo), "sum_of_converted": plain(sum((n for n, _ in todo.values()), start=0) or 0), "left_as_text": few(left)}
+    return out | ({"mismatch": few(bad)} if bad else {}) | ({"unsaved": True} if todo else {})
+
+
+# ---------- 增删行列 ----------
+
+def line_text(axis, a, n=1):
+    if axis == "row":
+        return f"第 {a} 行" if n == 1 else f"第 {a}-{a + n - 1} 行"
+    return f"{col_name(a)} 列" if n == 1 else f"{col_name(a)}-{col_name(a + n - 1)} 列"
+
+
+def whole(ws, axis, a, n):
+    return ws.Range(f"{a}:{a + n - 1}" if axis == "row" else f"{col_name(a)}:{col_name(a + n - 1)}")
+
+
+def cell_at(axis, i, k):
+    return (i, k) if axis == "row" else (k, i)
+
+
+def lines_of(g, axis, i):
+    if axis == "row":
+        return g[i - 1] if 1 <= i <= len(g) else []
+    return [row[i - 1] if i <= len(row) else None for row in g] if i >= 1 else []
+
+
+
+def match_borders(ws, axis, at, count, src, size):
+    """旁边是合并过的合计行时，WPS 插入的新行会少掉格子之间的竖线，照着样板行补上。"""
+    size = min(size, 1000)
+    row = axis == "row"
+
+    def look(rng):
+        return [(x.LineStyle, x.Weight) for x in map(rng.Borders, (7, 10, 11) if row else (8, 9, 12))]
+    if size > 1 and (whole_ := look(box(ws, *cell_at(axis, src, 1), *cell_at(axis, src, size)))) == look(box(ws, *cell_at(axis, at, 1), *cell_at(axis, at + count - 1, size))) \
+            and all(x[0] is not None for x in whole_):
+        return  # 整行一个样，不用逐格比
+    for k in _range(1, min(size, 1000) + 1):
+        old, new = ws.Range(a1(*cell_at(axis, src, k))), box(ws, *cell_at(axis, at, k), *cell_at(axis, at + count - 1, k))
+        if old.MergeCells or new.MergeCells is not False:
+            continue
+        for side in ((7, 10) if axis == "row" else (8, 9)):
+            x, y = old.Borders(side), new.Borders(side)
+            if x.LineStyle != y.LineStyle or (x.LineStyle != -4142 and x.Weight != y.Weight):
+                y.LineStyle = x.LineStyle
+                if x.LineStyle != -4142:
+                    y.Weight, y.Color = x.Weight, x.Color
+
+
+def insert(ctx, path, sheet, axis, before, count, like, rows=None):
+    b, ws = ctx.sheet(path, sheet, True)
+    vals, fr = formula_grid(ws, "FormulaR1C1")
+    up, down = lines_of(fr, axis, before - 1), lines_of(fr, axis, before)
+    vup, vdown = lines_of(vals, axis, before - 1), lines_of(vals, axis, before)
+
+    def busy(v, f):
+        return sum(bool(y) or type(x) is float for x, y in zip(v, f))
+    if like == "auto":
+        like = "below" if before == 1 or (axis == "row" and not busy(vup, up) and busy(vdown, down)) else "above"
+        # 前一行没有数字，多半是标题行；但要是有合计正好算到前一行为止，它就是金额空着的最后一行明细
+        if like == "below" and before > 1 and (any(isinstance(v, str) and TOTAL.search(v) for v in vdown) or any(
+                f and stretch(f, w.Name, sheet, axis, before, count, True, r if w.Name == sheet else None) != f
+                for w in b.wb.Worksheets for r, row in enumerate(formula_grid(w)[1], 1) for f in row)):
+            like = "above"
+    if before == 1 and like == "above":
+        raise TableError("最前面没有可以照着的行（列），请用 like=below")
+    tmpl, other = (up, lines_of(fr, axis, before - 2)) if like == "above" else (down, lines_of(fr, axis, before + 1))
+    across = down if like == "above" else up
+    fill, skipped = {}, []
+    for k, f in enumerate(tmpl, 1):
+        if not f:
+            continue
+        same = any(k <= len(x) and x[k - 1] == f for x in (other, across))
+        if same or (axis == "row" and not ABOVE.search(f)):
+            fill[k] = f
+        else:
+            skipped.append(a1(*cell_at(axis, before - 1 if like == "above" else before, k)))
+    notes, items = [], {}
+    if rows:
+        if len(rows) > count:
+            raise TableError(f"给了 {len(rows)} 行内容，但只插入 {count} 行")
+        items = {(before + i, j): c for i, row in enumerate(rows) for j, v in enumerate(row, 1)
+                 if (c := to_cell(v, a1(before + i, j), notes))}
+        for (r, c), cell in items.items():  # 自己写了公式的列，用自己的
+            if cell.kind == "formula" and r == before:
+                fill.pop(c, None)
+        if clash := {col_name(c) for _, c in items if c in fill}:
+            raise TableError(f"{'、'.join(sorted(clash))} 列会自动填公式，这几列请传 null")
+    before_err = errors(b.wb)
+    near = before - 1 if like == "above" else before
+    limit = len(tmpl)
+    merges = [m for m in (span(ws, near, 1, near, limit, "merge") if axis == "row" else []) if m[0] == m[2]]
+
+    ctx.begin(b)
+    whole(ws, axis, before, count).Insert(-4121 if axis == "row" else -4161, 0 if like == "above" else 1)
+    src = whole(ws, axis, before - 1 if like == "above" else before + count, 1)
+    new = whole(ws, axis, before, count)
+    if axis == "row":
+        new.RowHeight = src.RowHeight
+        for i in range(count):
+            for _, le, _, ri in merges:
+                box(ws, before + i, le, before + i, ri).Merge()
+    else:
+        new.ColumnWidth = src.ColumnWidth
+    if new.EntireRow.Hidden is not False and axis == "row":
+        new.EntireRow.Hidden = False
+    match_borders(ws, axis, before, count, before - 1 if like == "above" else before + count, len(tmpl))
+    changed = []
+    for k, f in fill.items():
+        t, z = cell_at(axis, before, k), cell_at(axis, before + count - 1, k)
+        rng = box(ws, *t, *z)
+        if rng.NumberFormat == "@":
+            rng.NumberFormat = "General"
+        rng.FormulaR1C1 = f
+        changed.append(f"{addr((*t, *z))} 填入公式 {ws.Range(a1(*t)).Formula}")
+    # 插入位置后面那一行，如果原来和前一行是同一个套路（如滚动余额），让它接上新行
+    fixed = []
+    for k, f in enumerate(down, 1):
+        if f and k <= len(up) and up[k - 1] == f:
+            cell = ws.Range(a1(*cell_at(axis, before + count, k)))
+            if cell.FormulaR1C1 != f and not cell.HasArray:
+                cell.FormulaR1C1 = f
+                fixed.append(f"{a1(*cell_at(axis, before + count, k))} 接上新行：{cell.Formula}")
+    # 停在插入位置旁边的合计区域，把新行包进去
+    at_end, manual = like == "above", []
+    for w in b.wb.Worksheets:
+        wn = w.Name
+        todo = {}
+        _, f2 = formula_grid(w)
+        for r, row in enumerate(f2, 1):
+            for c, f in enumerate(row, 1):
+                if not f or (wn == sheet and before <= (r if axis == "row" else c) < before + count):
+                    continue
+                home = (r if axis == "row" else c) if wn == sheet else None
+                g = stretch(f, wn, sheet, axis, before, count, at_end, home)
+                if g == f:
+                    if not at_end and stretch(f, wn, sheet, axis, before, count, True, home) != f:
+                        manual.append(f"{wn}!{a1(r, c)} {f}")
+                    continue
+                todo[r, c] = f, g
+        locked = bool(todo) and w.ProtectContents
+        for t, le, bo, ri in blocks(todo):
+            part = box(w, t, le, bo, ri)
+            cells = [(r, c) for r in _range(t, bo + 1) for c in _range(le, ri + 1)]
+            if not locked and part.HasArray is False:
+                part.Formula = tuple(tuple(todo[r, c][1] for c in _range(le, ri + 1)) for r in _range(t, bo + 1)) if len(cells) > 1 else todo[t, le][1]
+                done = cells
+            else:
+                done = [x for x in cells if not locked and not w.Range(a1(*x)).HasArray]
+                for x in done:
+                    w.Range(a1(*x)).Formula = todo[x][1]
+            fixed += [f"{wn}!{a1(*x)}：{todo[x][0]} → {todo[x][1]}" for x in done]
+            manual += [f"{wn}!{a1(*x)} {todo[x][0]}" for x in sorted(set(cells) - set(done))]
+        for co in w.ChartObjects():  # 图表的数据范围也跟着扩
+            for i in _range(1, co.Chart.SeriesCollection().Count + 1):
+                s = co.Chart.SeriesCollection(i)
+                f = s.Formula
+                if (g := stretch(f, wn, sheet, axis, before, count, at_end)) != f:
+                    s.Formula = g
+                    fixed.append(f"{wn} 的图表 {co.Name} 包进了新行（列）")
+    for n in b.wb.Names:
+        ref = str(n.RefersTo)
+        if (g := stretch(ref, "", sheet, axis, before, count, at_end)) != ref:
+            n.RefersTo = g
+            fixed.append(f"名称 {n.Name}：{ref} → {g}")
+    for lo in ws.ListObjects if axis == "row" and at_end else []:  # 超级表末尾加的行也算进表里
+        a = lo.Range
+        if a.Row + a.Rows.Count == before and not lo.ShowTotals:
+            lo.Resize(box(ws, a.Row, a.Column, before + count - 1, a.Column + a.Columns.Count - 1))
+            fixed.append(f"超级表 {lo.Name} 包进了新行")
+    ctx.calc()
+    out = {"inserted": line_text(axis, before, count), "format_from": "前一行（列）" if like == "above" else "后一行（列）"}
+    if items:
+        out["written"] = put(ctx, b, ws, items, False, notes)
+    if changed:
+        out["formulas_filled"] = few(changed)
+    if skipped:
+        out["formulas_not_filled"] = f"{'、'.join(few(skipped))} 的公式像是汇总，没有往新行（列）填，需要的话请自己写"
+    if fixed:
+        out["formulas_adjusted"] = few(fixed, 8)
+    if manual:
+        out["not_including_new"] = few(manual)
+    if e := new_errors(before_err, errors(b.wb)):
+        out["new_errors"] = e
+    out["unsaved"] = True
+    return out
+
+
+def delete(ctx, path, sheet, axis, first, last):
+    b, ws = ctx.sheet(path, sheet, True)
+    if last < first or first < 1:
+        raise TableError("起止位置写反了")
+    vals, fr = formula_grid(ws, "FormulaR1C1")
+    size = len(vals) if axis == "row" else len(vals[0])
+    if first > size:
+        raise TableError(f"{line_text(axis, first)} 已经超出有内容的范围")
+    last = min(last, size)
+    gone = {}
+    for i in range(first, last + 1):
+        line = [from_wps(v) for v in lines_of(vals, axis, i)]
+        if any(v not in (None, "") for v in line):
+            gone[i if axis == "row" else col_name(i)] = line
+    up, down = lines_of(fr, axis, first - 1), lines_of(fr, axis, last + 1)
+    hid = hidden_rows(ws, first, last) if axis == "row" else []
+    before_err = errors(b.wb)
+    ctx.begin(b)
+    whole(ws, axis, first, last - first + 1).Delete()
+    fixed = []
+    for k, f in enumerate(down, 1):
+        if f and k <= len(up) and up[k - 1] == f:
+            cell = ws.Range(a1(*cell_at(axis, first, k)))
+            if cell.FormulaR1C1 != f and not cell.HasArray:
+                cell.FormulaR1C1 = f
+                fixed.append(f"{a1(*cell_at(axis, first, k))}：{cell.Formula}")
+    ctx.calc()
+    out = {"deleted": line_text(axis, first, last - first + 1), "with_content": len(gone), "deleted_content": dict(list(gone.items())[:20])}
+    if hid:
+        out["hidden_rows_deleted"] = runs(hid)
+    if fixed:
+        out["formulas_reconnected"] = few(fixed)
+    if e := new_errors(before_err, errors(b.wb)):
+        out["new_errors"] = e
+        out["warning"] = "删掉的内容还被别的公式引用着，出现了新错误。告诉用户，或 close_book(discard=true) 放弃这次改动。"
+    out["unsaved"] = True
+    return out
+
+
+Like = Annotated[Literal["auto", "above", "below"], Field(description="照哪边的格式和公式：above 前一行（列），below 后一行（列），auto 自动")]
+
+
+@tool("write")
+def insert_rows(ctx, path: Path_, sheet: Sheet, before: Annotated[int, Field(description="插在第几行前面；要加在合计上面就写合计那一行", ge=1)],
+                count: Annotated[int, Field(ge=1, le=5000)] = 1, like: Like = "auto",
+                rows: Annotated[list[Row] | None, Field(description=f"可选，新行内容，从 A 列起。{VALUE}")] = None) -> dict:
+    """插入行：带上格式、横向合并和公式，滚动余额接上，合计公式把新行算进去，并列出改了哪些公式。"""
+    return insert(ctx, path, sheet, "row", before, count, like, rows)
+
+
+@tool("write")
+def insert_columns(ctx, path: Path_, sheet: Sheet, before: Annotated[str, Field(description="插在哪一列前面，如 D")],
+                   count: Annotated[int, Field(ge=1, le=200)] = 1, like: Like = "auto") -> dict:
+    """插入列：带上格式和合计行公式，横向合计把新列算进去。"""
+    return insert(ctx, path, sheet, "col", col_index(before), count, like)
+
+
+@tool("write")
+def delete_rows(ctx, path: Path_, sheet: Sheet, first: Annotated[int, Field(ge=1)], last: Annotated[int, Field(ge=1)]) -> dict:
+    """删除整行（含首尾）。返回删掉的内容，有公式因此报错会指出来。"""
+    return delete(ctx, path, sheet, "row", first, last)
+
+
+@tool("write")
+def delete_columns(ctx, path: Path_, sheet: Sheet, first: Annotated[str, Field(description="如 D")], last: str) -> dict:
+    """删除整列（含首尾）。返回删掉的内容，有公式因此报错会指出来。"""
+    return delete(ctx, path, sheet, "col", col_index(first), col_index(last))
+
+
+# ---------- 排序 ----------
+
+@tool("write")
+def sort_range(ctx, path: Path_, sheet: Sheet, range: Annotated[str, Field(description="连标题行一起写，不含合计行，如 A3:H50")],
+               keys: Annotated[list[dict[str, Any]], Field(description='按先后写：[{"column":"部门"},{"column":"金额","descending":true}]，column 写列标题或列字母')],
+               has_header: bool = True,
+               unhide: Annotated[bool, Field(description="有隐藏行或筛选时，true 表示先全部显示再排")] = False) -> dict:
+    """排序，可以按多列。有隐藏行、合并单元格、合计行、跨行公式时会停下说明原因；排完核对每一行都还在。"""
+    b, ws = ctx.sheet(path, sheet, True)
+    last_r, last_c = extent(ws)
+    r1, c1, r2, c2 = parse_range(range, last_r, last_c)
+    r2, c2 = min(r2, last_r), min(c2, last_c)
+    top = r1 + 1 if has_header else r1
+    if not keys or r2 <= top:
+        raise TableError("至少要有一个排序列和两行数据")
+    vals, fr = formula_grid(ws, "FormulaR1C1")
+    header = titles(ws, r1, c1, c2) if has_header else []
+    order = []
+    for k in keys:
+        if set(k) - {"column", "descending"} or "column" not in k:
+            raise TableError(f"排序条件看不懂：{k}")
+        order.append((column_of(k["column"], header, c1, c2), bool(k.get("descending"))))
+    body = [row[c1 - 1:c2] for row in vals[top - 1:r2]]
+    if m := span(ws, top, c1, r2, c2, "merge", 5):
+        raise TableError(f"数据里有合并单元格（{'、'.join(map(addr, m))}），排序会乱。请先处理合并单元格。")
+    if t := [top + i for i, row in enumerate(body) if any(isinstance(v, str) and TOTAL.search(v) for v in row)]:
+        raise TableError(f"第 {'、'.join(runs(t))} 行像是合计行，排序会把它混进数据里。请把 range 缩到不含合计行。")
+    for c, side in ((c1 - 1, "左"), (c2 + 1, "右")):
+        if 1 <= c <= last_c and any(vals[r - 1][c - 1] not in (None, "") for r in _range(top, r2 + 1)):
+            raise TableError(f"区域{side}边的 {col_name(c)} 列还有数据，只排这几列会和它错行。请把 range 扩到整张表。")
+    cross = []
+    for r in _range(top, r2 + 1):
+        for c in _range(c1, c2 + 1):
+            f = fr[r - 1][c - 1]
+            if f and re.search(r"(?<![!\w])R\[-?\d+\]C", re.sub(r'"[^"]*"', "", f)):
+                cross.append(a1(r, c))
+    if cross:
+        raise TableError(f"{'、'.join(few(cross, 5))} 的公式引用了别的行（如滚动余额），排序后会算错，没有排。")
+    hid = hidden_rows(ws, top, r2)
+    if hid and not unhide:
+        raise TableError(f"第 {'、'.join(runs(hid))} 行是隐藏的或被筛掉了，WPS 排序不会动它们，结果会错。问过用户后可以用 unhide=true 先全部显示。")
+    notes = []
+    for c, _ in order:
+        kinds = {type(row[c - c1]) for row in body} - {type(None)}
+        if str in kinds and float in kinds:
+            notes.append(f"{col_name(c)} 列数字和文本混着，文本会单独排在一头，可先用 fix_text_numbers")
+    outside = []
+    for w in b.wb.Worksheets:
+        wn = w.Name
+        _, f2 = formula_grid(w)
+        for r, row in enumerate(f2, 1):
+            for c, f in enumerate(row, 1):
+                if f and not (wn == sheet and top <= r <= r2 and c1 <= c <= c2) and any(
+                        n == sheet and not rng and top <= a <= r2 and c1 <= z <= c2 for n, a, z, _, _, rng in refs(f, wn)):
+                    outside.append(f"{wn}!{a1(r, c)} {f}")
+    if outside:
+        notes.append(f"这些公式指着数据区里固定的格子，排序后取到的会是别的行：{'、'.join(few(outside, 10))}")
+
+    ctx.begin(b)
+    if hid:
+        if ws.FilterMode:
+            ws.ShowAllData()
+        ws.Range(f"{top}:{r2}").EntireRow.Hidden = False
+        if left := hidden_rows(ws, top, r2):
+            raise TableError(f"第 {'、'.join(runs(left))} 行没能显示出来，没有排序")
+    rng = box(ws, top, c1, r2, c2)
+    old = Counter(tuple(row) for row in grid(rng))
+    s = ws.Sort
+    s.SortFields.Clear()
+    for c, desc in order:
+        s.SortFields.Add(box(ws, top, c, r2, c), 0, 2 if desc else 1)
+    s.SetRange(rng)
+    s.Header = 2
+    s.MatchCase = False
+    s.Orientation = 1
+    s.Apply()
+    s.SortFields.Clear()
+    ctx.calc()
+    now = grid(rng)
+    if Counter(tuple(row) for row in now) != old:
+        raise TableError("排序后的数据和排序前对不上，请 close_book(discard=true) 放弃这次改动。")
+    keys_now = [[from_wps(row[c - c1]) for c, _ in order] for row in now]
+    out = {"sorted_rows": len(now), "check": "排序前后每一行都在，内容一致", "first": keys_now[:5], "last": keys_now[-3:]}
+    if hid:
+        out["unhidden_rows"] = runs(hid)
+    if notes:
+        out["notes"] = notes
+    out["unsaved"] = True
+    return out
+
+
+
+
+# ---------- 工作表 ----------
+
+@tool("write")
+def add_sheet(ctx, path: Path_, name: Annotated[str, Field(description="新工作表名")]) -> dict:
+    """在最后面加一张空白工作表。"""
+    b = ctx.book(path)
+    ctx.writable(b)
+    check_name(b.wb, name)
+    ctx.begin(b)
+    b.wb.Worksheets.Add(None, b.wb.Sheets(b.wb.Sheets.Count)).Name = name
+    return {"sheets": [w.Name for w in b.wb.Sheets], "unsaved": True}
+
+
+@tool("write", 300)
+def copy_sheet(ctx, path: Path_, sheet: Sheet, new_name: str,
+               to_path: Annotated[str | None, Field(description="复制到另一个表格文件；不写就在本文件里复制")] = None) -> dict:
+    """整张复制工作表（格式、公式都带上），放在最后面。复制到别的文件时会指出还连着原文件的公式。"""
+    b, ws = ctx.sheet(path, sheet)
+    d = ctx.book(to_path) if to_path else b
+    ctx.writable(d)
+    check_name(d.wb, new_name)
+    links = set(d.wb.LinkSources(1) or ())
+    ctx.begin(d)
+    ws.Copy(None, d.wb.Sheets(d.wb.Sheets.Count))
+    new = d.wb.Sheets(d.wb.Sheets.Count)
+    new.Name = new_name
+    ctx.calc()
+    if extent(ws) != extent(new) or (d is not b and grid(ws.UsedRange) != grid(new.UsedRange)):
+        note = "复制后的内容和原表不完全一样，请核对（公式取数的位置可能变了）"
+    else:
+        note = "复制后的内容和原表一致"
+    out = {"copied_to": d.path, "sheets": [w.Name for w in d.wb.Sheets], "check": note}
+    if more := set(d.wb.LinkSources(1) or ()) - links:
+        _, fs = formula_grid(new)
+        out["new_external_links"] = {"files": sorted(more), "cells": few(a1(r, c) for r, row in enumerate(fs, 1) for c, f in enumerate(row, 1) if f and "[" in f)}
+    return out | {"unsaved": True}
+
+
+@tool("write")
+def rename_sheet(ctx, path: Path_, sheet: Sheet, new_name: str) -> dict:
+    """给工作表改名，公式里的引用会跟着变。"""
+    b, ws = ctx.sheet(path, sheet)
+    ctx.writable(b)
+    if new_name.lower() != sheet.lower():
+        check_name(b.wb, new_name)
+    before = errors(b.wb)
+    ctx.begin(b)
+    ws.Name = new_name
+    ctx.calc()
+    e = new_errors({new_name if k == sheet else k: v for k, v in before.items()}, errors(b.wb))
+    return {"sheets": [w.Name for w in b.wb.Sheets], "unsaved": True} | ({"new_errors": e} if e else {})
+
+
+@tool("write")
+def delete_sheet(ctx, path: Path_, sheet: Sheet,
+                 force: Annotated[bool, Field(description="别的表还在引用它时也删")] = False) -> dict:
+    """删除整张工作表。还有别的公式引用它时会先拒绝。用户明确要求删除时才用。"""
+    b, ws = ctx.sheet(path, sheet)
+    ctx.writable(b)
+    if b.wb.Sheets.Count == 1:
+        raise TableError("只剩这一张工作表，不能删")
+    used = []
+    for w in b.wb.Worksheets:
+        if w.Name != sheet:
+            _, fs = formula_grid(w)
+            used += [f"{w.Name}!{a1(r, c)}" for r, row in enumerate(fs, 1) for c, f in enumerate(row, 1)
+                     if f and (f"{sheet}!" in f or f"{sheet}'!" in f)]
+    if used and not force:
+        raise TableError(f"还有公式在引用「{sheet}」：{'、'.join(few(used, 10))}。删掉后它们会变成 #REF!，确定要删请用 force=true。")
+    size = "{}行×{}列".format(*extent(ws))
+    ctx.begin(b)
+    ws.Delete()
+    left = [w.Name for w in b.wb.Sheets]
+    if sheet in left:
+        raise TableError("没有删掉，工作簿结构可能被保护")
+    return {"deleted": sheet, "size": size, "sheets": left, "broken_formulas": few(used), "unsaved": True}
+
+
+# ---------- 格式 ----------
+
+def color(s):
+    if not re.fullmatch(r"#?[0-9A-Fa-f]{6}", s):
+        raise TableError(f"颜色请写成 #FFCC00：{s}")
+    n = int(s.lstrip("#"), 16)
+    return (n & 255) << 16 | n & 0xFF00 | n >> 16
+
+
+@tool("write")
+def format_range(ctx, path: Path_, sheet: Sheet, range: Rng,
+                 number_format: Annotated[str | None, Field(description='如 #,##0.00、0.00%、yyyy-mm-dd')] = None,
+                 bold: bool | None = None, font: str | None = None, size: float | None = None,
+                 font_color: Annotated[str | None, Field(description="如 #FF0000")] = None,
+                 fill: Annotated[str | None, Field(description="底色 #FFFF00；写 none 去掉底色")] = None,
+                 align: Literal["left", "center", "right"] | None = None, wrap: bool | None = None,
+                 borders: Annotated[bool | None, Field(description="true 加细边框，false 去掉")] = None,
+                 merge: Annotated[bool | None, Field(description="true 合并，false 取消合并")] = None,
+                 column_width: float | None = None, row_height: float | None = None,
+                 autofit: Annotated[bool, Field(description="按内容自动调列宽")] = False) -> dict:
+    """只改外观，不改内容。合并时如果会丢掉内容就拒绝。"""
+    b, ws = ctx.sheet(path, sheet, True)
+    r1, c1, r2, c2 = parse_range(range, *extent(ws))
+    rng = box(ws, r1, c1, r2, c2)
+    old = grid(rng, "Formula")
+    if merge:
+        full = [a1(r1 + i, c1 + j) for i, row in enumerate(old) for j, v in enumerate(row) if v not in (None, "")]
+        if [f for f in full if f != a1(r1, c1)]:
+            raise TableError(f"合并后只会留下左上角的内容，{'、'.join(few(full, 5))} 里有内容，没有合并。")
+    fc = color(font_color) if font_color else None
+    bg = color(fill) if fill and fill != "none" else None
+    ctx.begin(b)
+    if number_format is not None:
+        rng.NumberFormat = number_format
+    if bold is not None:
+        rng.Font.Bold = bold
+    if font:
+        rng.Font.Name = font
+    if size:
+        rng.Font.Size = size
+    if fc is not None:
+        rng.Font.Color = fc
+    if fill == "none":
+        rng.Interior.Pattern = -4142
+    elif bg is not None:
+        rng.Interior.Color = bg
+    if align:
+        rng.HorizontalAlignment = {"left": -4131, "center": -4108, "right": -4152}[align]
+    if wrap is not None:
+        rng.WrapText = wrap
+    if borders is not None:
+        rng.Borders.LineStyle = 1 if borders else -4142
+    if merge is not None:
+        rng.Merge() if merge else rng.UnMerge()
+    if column_width:
+        rng.ColumnWidth = column_width
+    if row_height:
+        rng.RowHeight = row_height
+    if autofit:
+        rng.EntireColumn.AutoFit()
+    if grid(rng, "Formula") != old:
+        raise TableError("改格式后内容变了，请 close_book(discard=true) 放弃这次改动。")
+    return {"formatted": addr((r1, c1, r2, c2)), "sample": rng.Cells(1, 1).Text, "unsaved": True}
+
+
+# ---------- 保存 ----------
+
+@tool("save", 300)
+def save_book(ctx, path: Path_,
+              as_path: Annotated[str | None, Field(description="另存为的新文件完整路径（推荐，原文件不动）")] = None,
+              overwrite_original: Annotated[bool, Field(description="用户明确要求直接改原文件时才用，会先自动备份")] = False) -> dict:
+    """保存。默认要另存成新文件；改完不保存就等于没改。"""
+    out = ctx.save(path, as_path, overwrite_original)
+    if p := [w.Name for w in ctx.book(out["saved"]).wb.Worksheets if pivots(w)]:
+        out["pivots"] = f"{'、'.join(p)} 有透视表，改过数据又没刷新的话，请先 refresh_pivots 再保存一次"
+    if e := errors(ctx.book(out["saved"]).wb):
+        out["formula_errors"] = {k: few(v) for k, v in e.items()}
+    return out | {"bytes": os.path.getsize(out["saved"])}
+
+
+@tool()
+def close_book(ctx, path: Path_, discard: Annotated[bool, Field(description="放弃没保存的改动")] = False) -> dict:
+    """关闭表格。有没保存的改动时会拒绝，除非 discard=true。"""
+    return ctx.close(path, discard)
+
+
+@tool("save", 300)
+def export_pdf(ctx, path: Path_, pdf_path: Annotated[str, Field(description="PDF 完整路径")],
+               sheet: Annotated[str | None, Field(description="只导出这一张；不写就导出整个文件")] = None) -> dict:
+    """导出 PDF，按表格自己的打印设置分页。"""
+    dst = norm(pdf_path)
+    if not dst.lower().endswith(".pdf") or os.path.exists(dst):
+        raise TableError(f"请换一个还不存在的 .pdf 文件名：{dst}")
+    if not os.path.isdir(os.path.dirname(dst)):
+        raise TableError(f"文件夹不存在：{os.path.dirname(dst)}")
+    target = ctx.sheet(path, sheet)[1] if sheet else ctx.book(path).wb
+    # WPS 不能直接导出到 \\服务器 开头的网络路径，所以先在本地生成，再复制过去
+    with tempfile.TemporaryDirectory(prefix="wps导出_", ignore_cleanup_errors=True) as d:
+        tmp = os.path.join(d, "p.pdf")
+        target.ExportAsFixedFormat(0, tmp)
+        if not os.path.exists(tmp):
+            raise TableError("WPS 没有生成 PDF")
+        try:
+            shutil.copyfile(tmp, dst)
+        except OSError as e:
+            raise TableError(f"PDF 生成了，但存不到 {dst}：{e.strerror}。请检查网络和写入权限；那里如果留下了同名文件，是不完整的。") from None
+    return {"pdf": dst, "bytes": os.path.getsize(dst)}

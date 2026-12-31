@@ -1,0 +1,17 @@
+[project]
+name = "wps-table-mcp"
+version = "0.1.0"
+description = "专门处理表格的 MCP：用本机 WPS 改表，改完自动核对"
+readme = "README.md"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
+authors = [{ name = "ag163" }]
+requires-python = ">=3.11"
+dependencies = ["mcp>=1.12,<2", "pywin32>=306; sys_platform == 'win32'", "olefile>=0.47", "pypdfium2>=4.30"]
+
+[dependency-groups]
+test = ["openpyxl", "pillow"]
+
+# 直接从文件夹运行，不打包安装；放在中文路径下也能启动
+[tool.uv]
+package = false
