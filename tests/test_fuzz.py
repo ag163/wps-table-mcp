@@ -90,6 +90,7 @@ async def odd_csv():
                     good = False
                 if not good:
                     bad.append((k, i, j, raw, got))
+        await c("close_book", path=q)
     ok("怪内容 CSV 导入，一格不走样", not bad, bad[:6])
 
 
@@ -127,6 +128,7 @@ async def odd_write():
     got = r.get("rows", {})
     bad = [(i, j, x, got.get(str(i))) for i, row in enumerate(vals, 1) for j, x in enumerate(row) if isinstance(x, (int, float)) and not isinstance(x, bool)
            and (x < 0 or x > 3e6) and (got.get(str(i)) or [None] * 8)[j] != x]
+    await c("close_book", path=W / "写2.xlsx")
     ok("日期格式的格子里有超大数、负数，也读得出来", got and not bad, [r if "ERR" in r else 0, *bad[:6]])
 
 
@@ -309,6 +311,7 @@ async def random_query():
         if "ERR" in r or {x[0] for x in r["only_in_甲"]} != set(gone) or [x[0] for x in r["only_in_乙"]] != ["新"] or {(x[0], x[3]) for x in r["different(名称,甲,乙,差)"]} != {(g, -0.1) for g in chg}:
             bad.append((k, "reconcile", r, gone, chg))
         await c("close_book", path=p, discard=True)
+        await c("close_book", path=W / f"乙{k}.xlsx")
     ok("随机汇总、筛选、透视、对账都和 Python 算的一样", not bad, bad[:4])
 
 
@@ -322,7 +325,8 @@ async def many_files():
         await c("close_book", path=p)
         return r.get("rows") == {"1": [i, i * 2]} and "ERR" not in s
     ok("25 个文件同时处理，互不串", all(await asyncio.gather(*(one(i) for i in range(25)))))
-    ok("用完都关了", await engine.run(lambda x: x.app.Workbooks.Count) == 0)
+    left = await engine.run(lambda x: [w.Name for w in x.app.Workbooks])
+    ok("用完都关了", not left, left)
 
 
 async def stuck():

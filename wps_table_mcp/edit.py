@@ -29,6 +29,11 @@ def is_date_format(nf) -> bool:
 
 # ---------- 打开与查看 ----------
 
+def links(wb) -> list[str]:
+    """引用到的别的文件。刚另存过的文件，WPS 会多报一个叫 #REF! 的，其实没有。"""
+    return [x for x in wb.LinkSources(1) or () if x != "#REF!"]
+
+
 def overview(b) -> dict:
     out = {"path": b.path, "read_only": b.read_only, "sheets": []}
     for ws in b.wb.Sheets:
@@ -43,8 +48,8 @@ def overview(b) -> dict:
         if ws.ProtectContents:
             s["protected"] = True
         out["sheets"].append(s)
-    if links := b.wb.LinkSources(1):
-        out["external_links"] = list(links)
+    if found := links(b.wb):
+        out["external_links"] = found
     if n := names(b.wb):
         out["names"] = n
     if b.wb.HasVBProject:
@@ -110,8 +115,11 @@ def inspect_sheet(ctx, path: Path_, sheet: Sheet,
         out["filter"] = ws.AutoFilter.Range.Address.replace("$", "") + ("（正在筛选）" if ws.FilterMode else "")
     if ws.ProtectContents:
         out["protected"] = True
-    if d := dropdowns(ws):
-        out["dropdowns"] = d
+    drops, limits = dropdowns(ws)
+    if drops:
+        out["dropdowns"] = drops
+    if limits:
+        out["input_limits"] = few([f"{v} {k}" for k, v in limits.items()])
     out |= objects(ws)
     if t := tables(ws):
         out["tables"] = t
@@ -218,6 +226,10 @@ def put(ctx, b, ws, items: dict, overwrite_formulas: bool, notes: list[str]) -> 
     hit = [a1(r, c) for r, c in items if isinstance(f := fs[r - r1][c - c1], str) and f.startswith("=") and f != old[r - r1][c - c1]]
     if hit and not overwrite_formulas:
         raise TableError(f"这些格子里是公式，没有写：{'、'.join(few(hit))}。确实要盖掉公式时用 overwrite_formulas=true。")
+    for i in _range(1, ws.PivotTables().Count + 1):  # WPS 不拦，写进去就把统计结果改假了，一刷新又没了
+        t = ws.PivotTables(i).TableRange2
+        if hit := [a1(r, c) for r, c in items if t.Row <= r < t.Row + t.Rows.Count and t.Column <= c < t.Column + t.Columns.Count]:
+            raise TableError(f"{'、'.join(few(hit, 10))} 在透视表 {ws.PivotTables(i).Name} 里面，数是统计出来的，不能直接写。要改数请改原数据再 refresh_pivots，要改布局用 change_pivot。")
     if area.MergeCells is not False:
         for t, le, bo, ri in span(ws, r1, c1, r2, c2, "merge", 10**9):
             bad = [a1(r, c) for r, c in items if t <= r <= bo and le <= c <= ri and (r, c) != (t, le)]
@@ -736,7 +748,7 @@ def copy_sheet(ctx, path: Path_, sheet: Sheet, new_name: str,
     d = ctx.book(to_path) if to_path else b
     ctx.writable(d)
     check_name(d.wb, new_name)
-    links = set(d.wb.LinkSources(1) or ())
+    before = set(links(d.wb))
     ctx.begin(d)
     ws.Copy(None, d.wb.Sheets(d.wb.Sheets.Count))
     new = d.wb.Sheets(d.wb.Sheets.Count)
@@ -747,7 +759,7 @@ def copy_sheet(ctx, path: Path_, sheet: Sheet, new_name: str,
     else:
         note = "复制后的内容和原表一致"
     out = {"copied_to": d.path, "sheets": [w.Name for w in d.wb.Sheets], "check": note}
-    if more := set(d.wb.LinkSources(1) or ()) - links:
+    if more := set(links(d.wb)) - before:
         _, fs = formula_grid(new)
         out["new_external_links"] = {"files": sorted(more), "cells": few(a1(r, c) for r, row in enumerate(fs, 1) for c, f in enumerate(row, 1) if f and "[" in f)}
     return out | {"unsaved": True}
@@ -808,11 +820,16 @@ def format_range(ctx, path: Path_, sheet: Sheet, range: Rng,
                  bold: bool | None = None, font: str | None = None, size: float | None = None,
                  font_color: Annotated[str | None, Field(description="如 #FF0000")] = None,
                  fill: Annotated[str | None, Field(description="底色 #FFFF00；写 none 去掉底色")] = None,
-                 align: Literal["left", "center", "right"] | None = None, wrap: bool | None = None,
+                 italic: bool | None = None,
+                 align: Literal["left", "center", "right"] | None = None,
+                 vertical: Annotated[Literal["top", "center", "bottom"] | None, Field(description="上下对齐")] = None, wrap: bool | None = None,
                  borders: Annotated[bool | None, Field(description="true 加细边框，false 去掉")] = None,
+                 border_style: Annotated[Literal["thin", "medium", "thick", "dash", "dot", "double"] | None, Field(description="边框样式：细、中粗、粗、虚线、点线、双线")] = None,
+                 border_color: Annotated[str | None, Field(description="边框颜色，如 #808080")] = None,
                  merge: Annotated[bool | None, Field(description="true 合并，false 取消合并")] = None,
                  column_width: float | None = None, row_height: float | None = None,
-                 autofit: Annotated[bool, Field(description="按内容自动调列宽")] = False) -> dict:
+                 autofit: Annotated[bool, Field(description="按内容自动调列宽")] = False,
+                 autofit_rows: Annotated[bool, Field(description="按内容自动调行高")] = False) -> dict:
     """只改外观，不改内容。合并时如果会丢掉内容就拒绝。"""
     b, ws = ctx.sheet(path, sheet, True)
     r1, c1, r2, c2 = parse_range(range, *extent(ws))
@@ -824,11 +841,20 @@ def format_range(ctx, path: Path_, sheet: Sheet, range: Rng,
             raise TableError(f"合并后只会留下左上角的内容，{'、'.join(few(full, 5))} 里有内容，没有合并。")
     fc = color(font_color) if font_color else None
     bg = color(fill) if fill and fill != "none" else None
+    bc = color(border_color) if border_color else None
+    if borders is False and (border_style or border_color):
+        raise TableError("borders=false 是去掉边框，不能再写边框样式或颜色")
+    if autofit and column_width or autofit_rows and row_height:
+        raise TableError("自动调整和指定宽度（高度）只能写一个")
+    if border_color and not borders and not border_style and rng.Borders.LineStyle in (None, -4142):
+        raise TableError("这里没有边框，或边框不统一，只改颜色会多画出线来。请同时写 border_style，如 thin。")
     ctx.begin(b)
     if number_format is not None:
         rng.NumberFormat = number_format
     if bold is not None:
         rng.Font.Bold = bold
+    if italic is not None:
+        rng.Font.Italic = italic
     if font:
         rng.Font.Name = font
     if size:
@@ -841,10 +867,19 @@ def format_range(ctx, path: Path_, sheet: Sheet, range: Rng,
         rng.Interior.Color = bg
     if align:
         rng.HorizontalAlignment = {"left": -4131, "center": -4108, "right": -4152}[align]
+    if vertical:
+        rng.VerticalAlignment = {"top": -4160, "center": -4108, "bottom": -4107}[vertical]
     if wrap is not None:
         rng.WrapText = wrap
-    if borders is not None:
-        rng.Borders.LineStyle = 1 if borders else -4142
+    if borders is False:
+        rng.Borders.LineStyle = -4142
+    elif border_style or borders:
+        line, weight = {"thin": (1, 2), "medium": (1, -4138), "thick": (1, 4), "dash": (-4115, 2), "dot": (-4118, 2), "double": (-4119, None)}[border_style or "thin"]
+        rng.Borders.LineStyle = line
+        if weight and border_style:
+            rng.Borders.Weight = weight
+    if bc is not None:
+        rng.Borders.Color = bc
     if merge is not None:
         rng.Merge() if merge else rng.UnMerge()
     if column_width:
@@ -853,6 +888,8 @@ def format_range(ctx, path: Path_, sheet: Sheet, range: Rng,
         rng.RowHeight = row_height
     if autofit:
         rng.EntireColumn.AutoFit()
+    if autofit_rows:
+        rng.EntireRow.AutoFit()
     if grid(rng, "Formula") != old:
         raise TableError("改格式后内容变了，请 close_book(discard=true) 放弃这次改动。")
     return {"formatted": addr((r1, c1, r2, c2)), "sample": rng.Cells(1, 1).Text, "unsaved": True}

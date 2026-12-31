@@ -16,7 +16,8 @@ GUIDE = """用本机 WPS 处理表格（.xlsx .xls .xlsm .et .csv）。只要是
 4. 工具拒绝时，先看原因；需要 unhide、overwrite_formulas、clear_formulas、force 时先问用户。
 5. 合计、小计写公式，不要写算好的数。
 6. 有透视表的文件，改完数据要先 refresh_pivots 再保存。
-7. 要打印、改了版式、做了图表时，用 preview_page 看一眼页面。"""
+7. 要打印、改了版式、做了图表时，用 preview_page 看一眼页面。
+8. 图表、透视表、超级表、标色规则要调整时，用 change_chart、change_pivot、change_table、highlight(replace=…) 改原来的，不要删了重做。"""
 
 
 @asynccontextmanager

@@ -1,8 +1,9 @@
-"""清空、查找、筛选、冻结表头、下拉选项。"""
+"""清空、查找、筛选、冻结表头、下拉选项、填写限制。"""
 
 import re
 import unicodedata
-from typing import Annotated, Any
+from datetime import datetime
+from typing import Annotated, Any, Literal
 
 from pydantic import Field
 
@@ -16,8 +17,9 @@ _range = range  # 工具参数里也叫 range，留一个原来的
 
 @tool("write")
 def clear_range(ctx, path: Path_, sheet: Sheet, range: Rng,
-                clear_formulas: Annotated[bool, Field(description="区域里有公式时也清掉")] = False) -> dict:
-    """清空内容，格式、边框、下拉选项都留着。有公式时先拒绝；返回清掉了什么。"""
+                clear_formulas: Annotated[bool, Field(description="区域里有公式时也清掉")] = False,
+                what: Annotated[Literal["contents", "formats", "all"], Field(description="contents 只清内容；formats 只清格式（字体、底色、边框、数字格式、合并、自动标色），内容留着；all 全清，连下拉选项、批注")] = "contents") -> dict:
+    """清空内容（默认，格式和下拉留着），或只清格式，或全清。有公式时先拒绝；返回清掉了什么。"""
     b, ws = ctx.sheet(path, sheet, True)
     r1, c1, r2, c2 = parse_range(range, *extent(ws))
     rng = box(ws, r1, c1, r2, c2)
@@ -25,20 +27,33 @@ def clear_range(ctx, path: Path_, sheet: Sheet, range: Rng,
         if m[0] < r1 or m[1] < c1 or m[2] > r2 or m[3] > c2:
             raise TableError(f"区域只盖住了合并单元格 {addr(m)} 的一部分，请把 range 写到包住它，或避开它。")
     vals, shown, fs = grid(rng), grid(rng, "Value"), grid(rng, "Formula")
+    if what == "formats":
+        merged = [addr(m) for m in span(ws, r1, c1, r2, c2, "merge", 40)]
+        dates = [a1(r1 + i, c1 + j) for i, row in enumerate(shown) for j, v in enumerate(row) if isinstance(v, datetime)]
+        ctx.begin(b)
+        rng.ClearFormats()
+        if grid(rng, "Formula") != fs:
+            raise TableError("清格式后内容变了，请 close_book(discard=true) 放弃这次改动。")
+        out = {"formats_cleared": addr((r1, c1, r2, c2))}
+        if merged:
+            out["unmerged"] = few(merged)
+        if dates:
+            out["note"] = f"{'、'.join(few(dates, 5))} 是日期，去掉格式后会显示成一串数字，要恢复请用 format_range 设 number_format=yyyy-mm-dd"
+        return out | {"unsaved": True}
     has = [a1(r1 + i, c1 + j) for i, row in enumerate(fs) for j, f in enumerate(row)
            if isinstance(f, str) and f.startswith("=") and f != vals[i][j]]
     if has and not clear_formulas:
         raise TableError(f"这些格子里是公式，没有清空：{'、'.join(few(has))}。确实要清掉公式时用 clear_formulas=true。")
     gone = [f"{a1(r1 + i, c1 + j)} {from_wps(v, shown[i][j])}" for i, row in enumerate(vals) for j, v in enumerate(row) if v not in (None, "")]
-    if not gone and not has:
+    if not gone and not has and what == "contents":
         return {"cleared": 0, "note": "本来就是空的"}
     before = errors(b.wb)
     ctx.begin(b)
-    rng.ClearContents()
+    rng.ClearContents() if what == "contents" else rng.Clear()
     ctx.calc()
     if any(v is not None for row in grid(rng) for v in row):
         raise TableError("有些格子没有清掉，请 close_book(discard=true) 放弃这次改动。")
-    out = {"cleared": len(gone), "content": few(gone, 40)}
+    out = {"cleared": len(gone), "content": few(gone, 40)} | ({"also_cleared": "格式、下拉选项、批注"} if what == "all" else {})
     if h := hidden_rows(ws, r1, r2):
         out["hidden_rows_cleared"] = runs(h)
     if e := new_errors(before, errors(b.wb)):
@@ -51,15 +66,23 @@ def flat(s) -> str:
 
 
 @tool()
-def find_cells(ctx, path: Path_, text: Annotated[str, Field(description="要找的内容，按字面找，不用写通配符")],
+def find_cells(ctx, path: Path_, text: Annotated[str, Field(description="要找的内容，默认按字面找")],
                sheet: Annotated[str | None, Field(description="只找这一张；不写就找所有工作表（含隐藏的）")] = None,
                exact: Annotated[bool, Field(description="true 整格相同才算，false 包含就算")] = False,
-               in_formulas: Annotated[bool, Field(description="true 时在公式里找")] = False) -> dict:
+               in_formulas: Annotated[bool, Field(description="true 时在公式里找")] = False,
+               match_case: Annotated[bool, Field(description="true 时区分大小写、全半角和空格")] = False,
+               wildcard: Annotated[bool, Field(description="true 时 * 代表任意几个字，? 代表一个字；要找星号本身写 ~*")] = False) -> dict:
     """在表里找内容，返回位置和那一行的开头几格。不分大小写和全半角，忽略空格；找 1200 也能找到 1,200.00。"""
-    want = flat(text)
-    if not want:
+    norm_ = str if match_case else flat
+    want = norm_(text)
+    if not flat(text):
         raise TableError("要找的内容是空的")
-    n, d = parse_number(text), parse_date(text)
+    n, d = (None, None) if wildcard else (parse_number(text), parse_date(text))
+    if wildcard:
+        pat = re.compile("".join({"*": ".*", "?": "."}.get(x, re.escape(x[-1])) for x in re.findall(r"~[*?~]|.", want, re.S)), re.S)
+        hit_ = lambda s: bool(pat.fullmatch(s) if exact else pat.search(s))  # noqa: E731
+    else:
+        hit_ = lambda s: s == want if exact else want in s  # noqa: E731
     b = ctx.book(path)
     hits, total = [], 0
     for ws in [ctx.sheet(path, sheet)[1]] if sheet else b.wb.Worksheets:
@@ -69,12 +92,11 @@ def find_cells(ctx, path: Path_, text: Annotated[str, Field(description="要找�
         for r, row in enumerate(vals):
             for c, v in enumerate(row):
                 if in_formulas:
-                    ok = bool(fs[r][c]) and (flat(fs[r][c]) == want if exact else want in flat(fs[r][c]))
+                    ok = bool(fs[r][c]) and hit_(norm_(fs[r][c]))
                 elif v in (None, ""):
                     continue
                 else:
-                    s = flat(from_wps(v, shown[r][c]))
-                    ok = (s == want if exact else want in s) or (type(v) is float and bool(n and dec(v) == n[0] or d and v == to_serial(d)))
+                    ok = hit_(norm_(from_wps(v, shown[r][c]))) or (type(v) is float and bool(n and dec(v) == n[0] or d and v == to_serial(d)))
                 if not ok:
                     continue
                 total += 1
@@ -242,11 +264,23 @@ def freeze_panes(ctx, path: Path_, sheet: Sheet, rows: Annotated[int, Field(desc
     return {"frozen": f"上面 {rows} 行，左边 {columns} 列" if rows or columns else "已取消", "unsaved": True}
 
 
+Prompt = Annotated[str | None, Field(description="选中格子时弹出的提示，如 请填实发金额", max_length=255)]
+Message = Annotated[str | None, Field(description="填错时弹出的话", max_length=225)]
+
+
+def hints(v, prompt, message):
+    if prompt:
+        v.InputMessage, v.ShowInput = prompt, True
+    if message:
+        v.ErrorMessage = message
+
+
 @tool("write")
 def set_dropdown(ctx, path: Path_, sheet: Sheet, range: Rng,
                  options: Annotated[list[str] | None, Field(description='选项，如 ["教务处","总务处"]')] = None,
                  source: Annotated[str | None, Field(description="选项放在表里时写区域，如 名单!A2:A50（只能一行或一列）")] = None,
                  allow_other: Annotated[bool, Field(description="true 时允许手工填选项以外的内容")] = False,
+                 prompt: Prompt = None, message: Message = None,
                  remove: Annotated[bool, Field(description="true 去掉下拉")] = False) -> dict:
     """给格子设下拉选项，options 和 source 二选一。已填的内容不动，不在选项里的会列出来。"""
     b, ws = ctx.sheet(path, sheet, True)
@@ -282,6 +316,7 @@ def set_dropdown(ctx, path: Path_, sheet: Sheet, range: Rng,
         rng.Validation.IgnoreBlank = True
         rng.Validation.InCellDropdown = True
         rng.Validation.ShowError = not allow_other
+        hints(rng.Validation, prompt, message)
         first = ws.Range(a1(r1, c1)).Validation
         if first.Type != 3 or not first.Formula1:
             raise TableError("下拉没有设成功")
@@ -297,15 +332,140 @@ def set_dropdown(ctx, path: Path_, sheet: Sheet, range: Rng,
     return out | {"unsaved": True}
 
 
-def dropdowns(ws) -> dict[str, str]:
-    """表里已有的下拉，给体检用。一块里规则不一样时 WPS 会报错，就对半分开再问。"""
+LIMITS = {"whole": (1, "整数"), "decimal": (2, "数字"), "date": (4, "日期"), "time": (5, "时间"), "length": (6, "字数"), "formula": (7, "公式")}
+LIMIT_OPS = {"between": 1, "not_between": 2, "=": 3, "!=": 4, ">": 5, "<": 6, ">=": 7, "<=": 8}
+
+
+def bound(kind, v, name):
+    """限制里的边界 → (写给 WPS 的文字, 数值)；写公式时数值是 None。"""
+    if isinstance(v, str) and v.strip().startswith("=") and len(v.strip()) > 1:
+        return v.strip(), None
+    if kind == "date":
+        d = parse_date(v) if isinstance(v, str) else None
+        if not d:
+            raise TableError(f"{name} 要写成 2026-03-01 这样的日期，或 =格子")
+        n = dec(to_serial(d))
+    elif kind == "time":
+        m = re.fullmatch(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", v.strip()) if isinstance(v, str) else None
+        if not m or int(m[1]) > 23 or int(m[2]) > 59 or int(m[3] or 0) > 59:
+            raise TableError(f"{name} 要写成 08:30 这样的时间，或 =格子")
+        n = dec((int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3] or 0)) / 86400)
+    else:
+        got = parse_number(v) if isinstance(v, str) else None
+        if isinstance(v, bool) or v is None or isinstance(v, str) and not got:
+            raise TableError(f"{name} 要写数字，或 =格子")
+        n = got[0] if got else dec(v)
+        if kind != "decimal" and n != int(n) or kind == "length" and n < 0:
+            raise TableError(f"{name} 要写整数" + ("，不能是负数" if kind == "length" else ""))
+    return f"{n:f}", n
+
+
+@tool("write")
+def limit_input(ctx, path: Path_, sheet: Sheet, range: Rng,
+                kind: Annotated[Literal["whole", "decimal", "date", "time", "length", "formula"] | None,
+                                Field(description="whole 整数，decimal 数字，date 日期，time 时间，length 字数，formula 自己写公式判断")] = None,
+                op: Annotated[Literal["between", "not_between", "=", "!=", ">", "<", ">=", "<="] | None, Field(description="kind=formula 时不写")] = None,
+                value: Annotated[float | str | None, Field(description='边界，如 0、"2026-01-01"、"08:30"、"=B1"；kind=formula 时写公式，如 =B2<=C2（按区域左上角那格写）')] = None,
+                value2: Annotated[float | str | None, Field(description="between、not_between 的另一头")] = None,
+                strict: Annotated[Literal["stop", "warning", "info"], Field(description="stop 不让填，warning 警告后可以继续，info 只提醒")] = "stop",
+                prompt: Prompt = None, message: Message = None,
+                remove: Annotated[bool, Field(description="true 去掉限制")] = False) -> dict:
+    """限制格子能填什么（数据有效性）：数字范围、日期范围、字数等，填错会弹窗。已填的内容不动，不合规的会列出来。选项固定的用 set_dropdown。"""
+    import pywintypes
+    b, ws = ctx.sheet(path, sheet, True)
+    r1, c1, r2, c2 = parse_range(range, *extent(ws))
+    rng = box(ws, r1, c1, r2, c2)
+    old = grid(rng, "Formula")
+    if remove:
+        if kind or op or value is not None:
+            raise TableError("remove=true 时不要再写别的条件")
+        ctx.begin(b)
+        rng.Validation.Delete()
+        return {"range": addr((r1, c1, r2, c2)), "limit": "已去掉", "unsaved": True}
+    if not kind:
+        raise TableError("请写 kind，或用 remove=true 去掉限制")
+    two = op in ("between", "not_between")
+    if kind == "formula":
+        if op or value2 is not None or not isinstance(value, str) or not value.strip().lstrip("="):
+            raise TableError("kind=formula 时只写 value，如 =B2<=C2")
+        f1, n1, f2, n2 = "=" + value.strip().lstrip("="), None, None, None
+    else:
+        if not op or value is None or two != (value2 is not None):
+            raise TableError("请写 op 和 value；between、not_between 还要写 value2，别的不用")
+        f1, n1 = bound(kind, value, "value")
+        f2, n2 = bound(kind, value2, "value2") if two else (None, None)
+        if n1 is not None and n2 is not None and n1 > n2:
+            raise TableError("value 比 value2 大，写反了")
+    code = LIMITS[kind][0]
+    args = [code, {"stop": 1, "warning": 2, "info": 3}[strict], LIMIT_OPS[op] if op else 1, f1] + ([f2] if two else [])
+    was = b.wb.ActiveSheet
+    ctx.begin(b)
+    b.wb.Activate()
+    ws.Activate()
+    here = ctx.app.ActiveCell.Address
+    ws.Range(a1(r1, c1)).Select()  # 公式里的行号按选中的格子算
+    try:
+        rng.Validation.Delete()
+        try:
+            rng.Validation.Add(*args)
+        except pywintypes.com_error:
+            raise TableError(f"WPS 不接受这个条件：{f1}{' ~ ' + f2 if f2 else ''}。原来的限制已经去掉，请改好再设，或 close_book(discard=true) 放弃。") from None
+        v = rng.Validation
+        v.IgnoreBlank, v.ShowError = True, True
+        hints(v, prompt, message)
+    finally:
+        ws.Range(here).Select()
+        was.Activate()
+    v = ws.Range(a1(r1, c1)).Validation
+    if v.Type != code or op and v.Operator != LIMIT_OPS[op]:
+        raise TableError("填写限制没有设成功")
+    if grid(rng, "Formula") != old:
+        raise TableError("设限制后内容变了，请 close_book(discard=true) 放弃这次改动。")
+    vals, shown = grid(rng), grid(rng, "Value")
+    filled = [(r1 + i, c1 + j, x, shown[i][j]) for i, row in enumerate(vals) for j, x in enumerate(row) if x not in (None, "")]
+    out = {"range": addr((r1, c1, r2, c2)), "limit": describe(v)}
+    if kind == "formula" or n1 is None or two and n2 is None:  # 条件里有公式，只能让 WPS 一格格判断
+        bad = [(r, c, x, s) for r, c, x, s in filled[:500] if ws.Range(a1(r, c)).Validation.Value is False]
+        if len(filled) > 500:
+            out["check"] = "已填的内容只核对了前 500 格"
+    else:
+        num = lambda x: dec(x) if type(x) is float else None  # noqa: E731
+        size = lambda x, s: dec(len(str(from_wps(x)))) if kind == "length" else num(x)  # noqa: E731
+        test = {"between": lambda x: n1 <= x <= n2, "not_between": lambda x: not n1 <= x <= n2}.get(op) or (lambda x: OPS[op](x, n1))
+        bad = [(r, c, x, s) for r, c, x, s in filled if (n := size(x, s)) is None or kind == "whole" and n != int(n) or not test(n)]
+    if bad:
+        out["already_wrong"] = few(f"{a1(r, c)} {clock(x) if kind == 'time' else from_wps(x, s)}" for r, c, x, s in bad)
+    return out | {"unsaved": True}
+
+
+def clock(x):
+    """时间格式的格子读出来是小数，换成 20:00:00 这样；不是一天内的时间就原样返回。"""
+    if type(x) is not float or not 0 <= x < 1:
+        return from_wps(x)
+    n = round(x * 86400)
+    return f"{n // 3600:02}:{n // 60 % 60:02}:{n % 60:02}"
+
+
+def describe(v) -> str:
+    """把一条填写限制说成人话。"""
+    name = {n: t for n, t in LIMITS.values()}.get(v.Type, "其他")
+    if v.Type == 7:
+        return f"公式 {v.Formula1}"
+    op = {n: t for t, n in LIMIT_OPS.items()}.get(v.Operator, "")
+    if op in ("between", "not_between"):
+        return f"{name}{'' if op == 'between' else '不'}在 {v.Formula1} ~ {v.Formula2} 之间"
+    return f"{name} {op} {v.Formula1}"
+
+
+def dropdowns(ws) -> tuple[dict[str, str], dict[str, str]]:
+    """表里已有的（下拉，其他填写限制），给体检用。一块里规则不一样时 WPS 会报错，就对半分开再问。"""
     import pywintypes
     try:
         areas = ws.Cells.SpecialCells(-4174).Areas
     except pywintypes.com_error:  # 一个都没有时 WPS 会报错
-        return {}
+        return {}, {}
     stack = [(a.Row, a.Column, a.Row + a.Rows.Count - 1, a.Column + a.Columns.Count - 1) for a in areas]
-    out, asked = {}, 0
+    out, limits, asked = {}, {}, 0
     while stack and asked < 1000:
         t, le, bo, ri = stack.pop(0)
         asked += 1
@@ -313,6 +473,8 @@ def dropdowns(ws) -> dict[str, str]:
             v = box(ws, t, le, bo, ri).Validation
             if v.Type == 3:
                 out.setdefault(v.Formula1, []).append(addr((t, le, bo, ri)))
+            elif v.Type in {n for n, _ in LIMITS.values()}:
+                limits.setdefault(describe(v), []).append(addr((t, le, bo, ri)))
         except pywintypes.com_error:
             if ri > le:
                 mid = (le + ri) // 2
@@ -320,4 +482,4 @@ def dropdowns(ws) -> dict[str, str]:
             elif bo > t:
                 mid = (t + bo) // 2
                 stack = [(t, le, mid, ri), (mid + 1, le, bo, ri)] + stack
-    return {k: ",".join(few(v, 10)) for k, v in out.items()}
+    return tuple({k: ",".join(few(v, 10)) for k, v in x.items()} for x in (out, limits))

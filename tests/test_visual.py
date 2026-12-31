@@ -177,7 +177,7 @@ async def super_table():
     r = await c("insert_rows", **kw, before=4, rows=[["丙", 10]])
     ok("末尾加行，超级表和合计都包进去", "ERR" not in r and "new_errors" not in r, r)
     r = await c("inspect_sheet", **kw)
-    ok("体检列出超级表", r.get("tables") == [{"name": "支出表", "range": "A1:C4"}], r.get("tables"))
+    ok("体检列出超级表", r.get("tables") == [{"name": "支出表", "range": "A1:C4", "style": "TableStyleMedium2"}], r.get("tables"))
     r = await c("sort_range", **kw, range="A1:C4", keys=[{"column": "金额", "descending": True}])
     ok("超级表里能排序", r.get("first") == [[10], [2], [1]], r)
     r = await c("filter_range", **kw, range="A1:C4", conditions=[{"column": "金额", "op": ">", "value": 1}])
