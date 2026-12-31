@@ -189,6 +189,28 @@ class Ctx:
             self.app.Visible = False
             win32gui.SetWindowPos(h, 0, 0, 0, 1600, 1000, side)
 
+    @contextmanager
+    def standing(self, b: Book, ws, cell: str):
+        """公式里的行号是相对选中的格子算的：先站到这一格，用完回到原处。隐藏的工作表选不了，临时显示一下。"""
+        import pywintypes
+        was, seen = b.wb.ActiveSheet, ws.Visible
+        try:
+            if seen != -1:
+                ws.Visible = -1
+            b.wb.Activate()
+            ws.Activate()
+            here = self.app.ActiveCell.Address
+            ws.Range(cell).Select()
+        except pywintypes.com_error:
+            raise TableError(f"「{ws.Name}」是隐藏的，工作簿结构又被保护了，设不了。请先在 WPS 里取消隐藏。") from None
+        try:
+            yield
+        finally:
+            ws.Range(here).Select()
+            was.Activate()
+            if seen != -1:
+                ws.Visible = seen
+
     def calc(self):
         if self.app.Calculation != -4105:
             self.app.Calculate()
@@ -274,6 +296,12 @@ class Ctx:
         if b.read_only:
             raise TableError("这个文件是只读打开的，不能改。先另存成新文件再改，或 close_book 后重新打开。")
 
+    def structure(self, b: Book):
+        """要增删、改名工作表时用"""
+        self.writable(b)
+        if b.wb.ProtectStructure:
+            raise TableError("这个文件的工作簿结构被保护了，不能增加、删除、改名工作表，透视表也建不了。请先在 WPS 里撤销工作簿保护（审阅 → 撤消工作簿保护）。")
+
     def create(self, path: str, sheet: str) -> Book:
         p = norm(path)
         if os.path.exists(p):
@@ -315,6 +343,11 @@ class Ctx:
                 raise TableError(f"文件夹不存在：{os.path.dirname(dst)}")
             if ext == ".xlsx" and b.wb.HasVBProject:
                 raise TableError("这个文件带宏，存成 .xlsx 会丢掉宏，请存成 .xlsm。")
+            if ext == ".xls":  # 旧格式放不下的行列，WPS 会直接丢掉，一声不吭
+                for w in b.wb.Worksheets:
+                    r, c = w.UsedRange.Row + w.UsedRange.Rows.Count - 1, w.UsedRange.Column + w.UsedRange.Columns.Count - 1
+                    if r > 65536 and self.app.WorksheetFunction.CountA(w.Range(f"65537:{r}")) or c > 256 and self.app.WorksheetFunction.CountA(w.Range(w.Cells(1, 257), w.Cells(r, c))):
+                        raise TableError(f"「{w.Name}」有 {r} 行、{c} 列，.xls 最多放 65536 行、256 列，多出来的会丢。请存成 .xlsx。")
             old = b.path
             b.wb.SaveAs(dst, fmt)
             del self.s.books[key(old)]

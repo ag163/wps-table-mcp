@@ -9,7 +9,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Field
 
 from .engine import norm
-from .grid import TOTAL, addr, box, check_name, column_of, extent, few, formula_grid, grid, hidden_rows, refs, runs, titles
+from .grid import TOTAL, addr, box, check_name, column_of, extent, few, formula_grid, grid, hidden_rows, refs, runs, titles, whole_only
 from .registry import Path_, Rng, Sheet, tool
 from .values import TableError, a1, col_name, dec, from_wps, parse_date, parse_range, plain, to_serial
 from .view import flat
@@ -289,6 +289,9 @@ def change_chart(ctx, path: Path_, sheet: Sheet, chart: Annotated[str, Field(des
     try:
         if kind:
             ch.ChartType = KINDS[kind]
+        if data and not ch.SeriesCollection().Count and ch.PivotLayout is None:  # 空图加系列时设不上名字，换一张新的
+            co = redraw(ws, co, now)
+            ch = co.Chart
         if now and now not in ("pie", "doughnut") and (kind or data or show_values) and not axes_ok(ch):
             if ch.PivotLayout is not None:
                 raise TableError("这张透视图用过饼图样式，WPS 换不成别的图，请在 WPS 里删掉重插。")
@@ -409,19 +412,37 @@ class Plan:
         if self.rows > 1:
             return pt, "总计和原数据一致"
         k = next(c for c, x in self.place.items() if x == 1)  # 只有一层分组时，逐组核对
-        groups = {}
-        for i, row in enumerate(vals):
-            groups.setdefault(flat(from_wps(row[k - c1], self.shown[i][k - c1]) or "(空白)"), []).append(row)
         area = pt.TableRange1
-        wrong, seen = [], 0
-        for i, line in enumerate(table[:-1]):
-            g = groups.get(flat(from_wps(line[0]) if line[0] is not None else ""))
-            if g is None or i == 0:
-                continue
-            seen += 1
+
+        def compare(same):
+            key = lambda v: "(空白)" if v in (None, "") else same(v) if isinstance(v, str) else v  # noqa: E731
+            groups, wrong, seen = {}, [], 0
+            for row in vals:
+                groups.setdefault(key(row[k - c1]), []).append(row)
+            for i, line in enumerate(table[:-1]):
+                g = groups.get(key(line[0]))
+                if g is None or i == 0 or line[0] is None and 2 in self.place.values():  # 有列字段时，上面几行是标题
+                    continue
+                seen += 1
+                wrong += check(i, line, g)
+            return groups, wrong, seen
+
+        def check(i, line, g):
+            wrong = []
             for (c, how), x in zip(data, line[-n:]):
                 if not close(x, pivot_total(how, [dec(row[c - c1]) for row in g if type(row[c - c1]) is float], sum(row[c - c1] not in (None, "") for row in g))) and not (x is None and how == "count"):
                     wrong.append(a1(area.Row + i, area.Column))
+            return wrong
+        # 「甲」和「甲 」在透视表里是两组，所以先按原文分组比
+        groups, wrong, seen = compare(lambda v: str(v).lower())
+        if wrong or seen != len(groups):
+            loose = compare(flat)
+            if not loose[1] and (wrong or loose[2] == len(loose[0])):
+                groups, wrong, seen = loose
+        near = {}
+        for g in {str(from_wps(row[k - c1])).lower() for row in vals if isinstance(row[k - c1], str)}:
+            near.setdefault(flat(g), []).append(g)
+        self.near = [x for x in near.values() if len(x) > 1]
         if wrong:
             raise TableError(f"透视表这几行和原数据对不上：{'、'.join(few(wrong))}，没有保留。")
         return pt, f"{seen} 组和总计都和原数据一致" if seen == len(groups) else "总计和原数据一致"
@@ -436,6 +457,7 @@ class Plan:
         finally:
             tmp.Delete()
         ws = self.b.wb.Worksheets(sheet)
+        whole_only(ws, row, row + h - 1, "要放透视表的地方，")
         spot = row, col, row + h - 1, col + w - 1
         inside = lambda r, c: own and own[0] <= r <= own[2] and own[1] <= c <= own[3]  # noqa: E731
         rng = box(ws, *spot)
@@ -445,7 +467,8 @@ class Plan:
 
 
 def pivot_done(pt, plan, check, sheet):
-    return {"sheet": sheet, "pivot": pt.Name, "range": pt.TableRange2.Address.replace("$", ""), "source": f"{plan.sheet}!{addr(plan.area)}", "check": check,
+    near = getattr(plan, "near", None)
+    return ({"look_alike": "这些只差空格或全半角，透视表当成不同的组：" + "；".join(few(("、".join(f"「{y}」" for y in sorted(x)) for x in near), 5))} if near else {}) | {"sheet": sheet, "pivot": pt.Name, "range": pt.TableRange2.Address.replace("$", ""), "source": f"{plan.sheet}!{addr(plan.area)}", "check": check,
             "preview": [[from_wps(v) for v in line] for line in grid(pt.TableRange1)[:15]],
             "note": "原数据改了，透视表不会自己变，要用 refresh_pivots 刷新", "unsaved": True}
 
@@ -487,7 +510,7 @@ def create_pivot(ctx, path: Path_, sheet: Sheet, range: Annotated[str, Field(des
         raise TableError("new_sheet 和 at 要写而且只能写一个")
     plan = Plan(ctx, path, sheet, range, rows, values, columns, filters)
     b = plan.b
-    ctx.writable(b)
+    ctx.structure(b)
     if new_sheet:
         check_name(b.wb, new_sheet)
     else:
@@ -593,9 +616,13 @@ def change_pivot(ctx, path: Path_, sheet: Sheet, pivot: Annotated[str, Field(des
     if values is None and d0 is None:
         raise TableError("原来的统计方式比较特殊，请写明 values")
     nf = number_format or next((f.NumberFormat for f in pt.DataFields if f.Function != HOW["count"][0]), "#,##0.00")
+    said = {str(x) for side in (rows, columns, filters) for x in side or []}  # 这次写明了位置的列，从原来的位置挪走
+    r0, c0, f0 = ([n for n in side if n not in said] for side in (r0, c0, f0))
     plan = Plan(ctx, path, src[0], range or addr(src[1:]), r0 if rows is None else rows, d0 if values is None else values,
                 c0 if columns is None else columns, f0 if filters is None else filters)
     old = area_of(pt)
+    ctx.structure(b)
+    whole_only(ws, old[0], old[2], "透视表")
     ctx.begin(b)
     was = b.wb.ActiveSheet.Name
     try:
@@ -628,6 +655,7 @@ def delete_pivot(ctx, path: Path_, sheet: Sheet, pivot: Annotated[str, Field(des
     used = leaning(b, sheet, area) + pivot_charts(b, pivot)
     if used and not force:
         raise TableError(f"还在用「{pivot}」：{'、'.join(few(used, 10))}。删了它们就取不到数了，确定要删请用 force=true。")
+    whole_only(ws, area[0], area[2], "透视表")
     ctx.begin(b)
     pt.TableRange2.Clear()
     ctx.calc()
@@ -652,6 +680,14 @@ def refresh_pivots(ctx, path: Path_) -> dict:
     b = ctx.book(path)
     ctx.writable(b)
     done, sheets = [], [w.Name for w in b.wb.Worksheets]
+    for w in b.wb.Worksheets:  # 标题改了名，WPS 刷新时会一声不吭把那一项扔掉，所以先看齐不齐
+        for pt in pivots(w):
+            if (src := pivot_source(pt)) and src[0] in sheets:
+                head = {str(from_wps(h)).strip().lower() for h in grid(box(b.wb.Worksheets(src[0]), src[1], src[2], src[1], src[4]))[0] if h not in (None, "")}
+                *sides, data = layout(pt)
+                used = [n for x in sides for n in x] + [d["column"] for d in data or []]
+                if gone := sorted({n for n in used if n.strip().lower() not in head}):
+                    raise TableError(f"「{w.Name}」的透视表 {pt.Name} 用到的列「{'、'.join(gone)}」，在 {src[0]} 第 {src[1]} 行的标题里找不到了（改过名或删掉了）。直接刷新会丢掉这几项，所以没有刷新。请把标题改回来，或 delete_pivot 后重新建。")
     for w in b.wb.Worksheets:
         for pt in pivots(w):
             if not done:
@@ -739,18 +775,21 @@ def highlight(ctx, path: Path_, sheet: Sheet, range: Annotated[str, Field(descri
                   '{"contains":"补"}、{"blank":true}、{"duplicates":true} 重复、{"top":3} 最大几个、{"bottom":3}、'
                   '{"formula":"$E4>$F4"}（按区域第一行写）、{"bars":true} 数据条、{"scale":true} 红黄绿色阶'))],
               column: Annotated[str | None, Field(description="看哪一列来判断，写列字母；写了就整行标色，不写就每格看自己")] = None,
-              fill: Annotated[str, Field(description="底色")] = "#FFC7CE", font_color: Annotated[str | None, Field(description="字色，如 #9C0006")] = None,
-              bold: bool = False, italic: bool = False, strike: Annotated[bool, Field(description="加删除线")] = False,
-              replace: Annotated[int | None, Field(description="改掉已有的第几条规则（inspect_sheet 里 highlights 的编号），先后次序不变；不写就是新加一条", ge=1)] = None) -> dict:
+              fill: Annotated[str | None, Field(description="底色，默认浅红")] = None, font_color: Annotated[str | None, Field(description="字色，如 #9C0006")] = None,
+              bold: bool | None = None, italic: bool | None = None, strike: Annotated[bool | None, Field(description="加删除线")] = None,
+              replace: Annotated[int | None, Field(description="改掉已有的第几条规则（inspect_sheet 里 highlights 的编号），先后次序不变，没写的颜色、粗体照旧；不写就是新加一条", ge=1)] = None) -> dict:
     """条件格式：符合条件的自动标色，数据变了颜色跟着变。设完逐格核对标得对不对，返回标了哪些行。"""
+    import pywintypes
     from .edit import color
     b, ws = ctx.sheet(path, sheet, True)
     last_r, last_c = extent(ws)
     r1, c1, r2, c2 = parse_range(range, last_r, last_c)
     r2, c2 = min(r2, max(last_r, r1)), min(c2, max(last_c, c1))
     rng = box(ws, r1, c1, r2, c2)
-    bg, fc = color(fill), color(font_color) if font_color else None
     old = rule_at(ws, replace) if replace else None
+    bg, fc = color(fill or "#FFC7CE"), color(font_color) if font_color else None
+    if old and not fill:
+        bg = old.Interior.Color if old.Interior.ColorIndex not in (None, -4142) else None
     if old:
         if when in ({"bars": True}, {"scale": True}) or old.Type not in (1, 2):
             raise TableError("数据条、色阶和这类规则不能直接改，请先用 remove_highlight 去掉这一条，再重新加")
@@ -781,46 +820,43 @@ def highlight(ctx, path: Path_, sheet: Sheet, range: Annotated[str, Field(descri
     area = box(ws, r1, kc1, r2, kc2).Address
     formula, test = rule_of(when, x, area, [v for row in judge for v in row])
 
-    was = b.wb.ActiveSheet
     ctx.begin(b)
-    b.wb.Activate()
-    ws.Activate()
-    here = ctx.app.ActiveCell.Address
-    ws.Range(a1(r1, c1)).Select()  # 公式里的行号是相对选中的格子算的，不先选好，标色会整体错位
     stop = min(r2, r1 + max(600 // (1 if key else c2 - c1 + 1), 1) - 1)  # 逐格核对颜色较慢，核对约 600 格
 
     def coloured():
         ctx.calc()
-        return {(r, c) for r in _range(r1, stop + 1) for c in (_range(c1, c2 + 1) if not key else [c1])
+        return set() if bg is None else {(r, c) for r in _range(r1, stop + 1) for c in (_range(c1, c2 + 1) if not key else [c1])
                 if ws.Range(a1(r, c)).DisplayFormat.Interior.Color == bg}
-    try:
+    with ctx.standing(b, ws, a1(r1, c1)):  # 公式里的行号是相对选中的格子算的，不先选好，标色会整体错位
         if old:
+            was = (2, None, old.Formula1) if old.Type == 2 else (1, old.Operator, old.Formula1, *([old.Formula2] if old.Operator in (1, 2) else []))
             old.Modify(2, None, "=FALSE")
         plain_ = coloured()  # 没有这条规则时就已经是这个颜色的：本来的底色，或别的规则标的
-        if old:
-            fcs = old
-            fcs.Modify(2, None, formula)
-        else:
-            fcs = rng.FormatConditions.Add(2, None, formula)
-        fcs.Interior.Color = bg
+        try:
+            if old:
+                fcs = old
+                fcs.Modify(2, None, formula)
+            else:
+                fcs = rng.FormatConditions.Add(2, None, formula)
+        except pywintypes.com_error:
+            if old:
+                old.Modify(*was)
+            raise TableError(f"WPS 不接受这个公式：{formula}。" + ("原来那条规则没有动。" if old else "没有加规则。")) from None
+        if bg is not None:
+            fcs.Interior.Color = bg
         if fc is not None:
             fcs.Font.Color = fc
-        elif old:
-            fcs.Font.ColorIndex = -4105
-        if old or bold:
+        if bold is not None:
             fcs.Font.Bold = bold
-        if old or italic:
+        if italic is not None:
             fcs.Font.Italic = italic
-        if old or strike:
+        if strike is not None:
             fcs.Font.Strikethrough = strike
         lit = coloured()
-    finally:
-        ws.Range(here).Select()
-        was.Activate()
     out = {"range": addr((r1, c1, r2, c2)), "rule": formula}
     if test:
         want = {(r1 + i, c1 if key else c1 + j) for i, row in enumerate(judge) for j, v in enumerate(row) if test(v, i)}
-        checked = {p for p in want if p[0] <= stop}
+        checked = {p for p in want if p[0] <= stop} if bg is not None else set()
         if lit - plain_ - checked:
             fcs.Delete()
             raise TableError(f"标色位置不对（{'、'.join(few((a1(*p) for p in sorted(lit - plain_ - checked)), 5))}），已去掉这条规则。")
@@ -831,7 +867,11 @@ def highlight(ctx, path: Path_, sheet: Sheet, range: Annotated[str, Field(descri
         lit = lit - plain_
     out["matched"] = len({p[0] for p in lit}) if key else len(lit)
     out["rows" if key else "cells"] = few(runs(sorted({p[0] for p in lit})), 30) if key else few((a1(*p) for p in sorted(lit)), 30)
-    if r2 > stop:
+    if bg is None:
+        out["check"] = "这条规则没有底色，标色位置没有逐格核对"
+        if not test:
+            del out["matched"], out["rows" if key else "cells"]
+    elif r2 > stop:
         out["check"] = f"颜色逐格核对了前 {stop - r1 + 1} 行"
     return out | {"unsaved": True}
 

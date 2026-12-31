@@ -153,7 +153,7 @@ async def random_ops():
         log = []
         for _ in range(14):
             n, kw = len(body), dict(path=p, sheet="表")
-            op = rnd.choice(["insert", "insert", "delete", "sort", "fill", "col", "clear", "filter", "delcol"])
+            op = rnd.choice(["insert", "insert", "delete", "sort", "fill", "col", "clear", "clear", "block", "filter", "delcol"])
             if op == "insert":
                 m, at = rnd.randint(1, 4), rnd.randint(0, n)
                 new = [[f"N{rnd.randint(0, 9999)}", rnd.choice("甲乙丙丁"), rnd.randint(-999, 9999) / 4, rnd.randint(0, 9)] + [None] * (len(cols) - 4) for _ in range(m)]
@@ -182,8 +182,17 @@ async def random_ops():
                 body[i][2] = v
             elif op == "clear":
                 i = rnd.randrange(n)
-                r = await c("clear_range", **kw, range=f"C{i + 2}:D{i + 2}")
-                body[i][2] = body[i][3] = None
+                z = min(n - 1, i + rnd.randint(0, 5))
+                r = await c("clear_range", **kw, range=f"C{i + 2}:D{z + 2}")
+                for x in body[i:z + 1]:
+                    x[2] = x[3] = None
+            elif op == "block":
+                i = rnd.randrange(n)
+                z = min(n, i + rnd.randint(2, 8))
+                new = [[rnd.randint(-999, 9999) / 4, rnd.randint(0, 9)] for _ in range(z - i)]
+                r = await c("write_range", **kw, start=f"C{i + 2}", rows=new)
+                for x, y in zip(body[i:z], new):
+                    x[2:4] = y
             elif op == "col":
                 name = f"新{len(log)}"
                 r = await c("insert_columns", **kw, before=col_name(len(cols) + 1))
@@ -198,7 +207,8 @@ async def random_ops():
                     x.pop()
             elif op == "filter":
                 r = await c("filter_range", **kw, range=f"A1:{col_name(len(cols))}{n + 1}", conditions=[{"column": "部门", "values": ["甲", "乙"]}])
-                r = await c("filter_range", **kw, range="A1:D2", conditions=[])
+                if rnd.random() < .3:  # 多数时候留着筛选，后面的操作就在有隐藏行的情况下做
+                    r = await c("filter_range", **kw, range="A1:D2", conditions=[])
             else:
                 continue
             log.append(op)

@@ -12,7 +12,7 @@ from pydantic import Field
 
 from .engine import norm
 from .grid import (TOTAL, addr, box, check_name, column_of, errors, extent, few, formula_grid, grid, hidden_rows,
-                   new_errors, refs, runs, span, stretch, titles)
+                   crosses, new_errors, no_pivot, pieces, refs, runs, span, stretch, titles)
 from .registry import Path_, Rng, Row, Sheet, tool
 from .values import (ERRORS, TableError, a1, col_index, col_name, from_wps, is_id_column, parse_date, parse_number, parse_range, plain, to_cell)
 from .structure import names, tables
@@ -21,6 +21,9 @@ from .visual import objects, pivots
 
 _range = range  # 工具参数里也叫 range，留一个原来的
 ABOVE = re.compile(r"(?<![!\w\]])R(?:\[-?\d+\]|\d+)?C(?:\[-?\d+\]|\d+)?:R\[-\d+\]C")  # 汇总上面各行的公式
+
+
+OWN_ROW = re.compile(r"(?<![\w!\]])RC|!RC|\[@|#This Row|ROW\(\)", re.I)
 
 
 def is_date_format(nf) -> bool:
@@ -200,6 +203,16 @@ def blocks(cells) -> list[list[int]]:
     return out
 
 
+def by_piece(ws, parts):
+    """正在筛选时，把跨着隐藏行的块再切开。"""
+    if not parts:
+        return parts
+    cut = pieces(ws, min(p[0] for p in parts), max(p[2] for p in parts))
+    if len(cut) == 1:
+        return parts
+    return [(max(t, x), le, min(bo, y), ri) for t, le, bo, ri in parts for x, y in cut if x <= bo and t <= y]
+
+
 def same_format(ws, t, bo, c):
     """一列里数字格式相同的各段 (行1, 行2, 格式)"""
     stack = [(t, bo)]
@@ -226,10 +239,9 @@ def put(ctx, b, ws, items: dict, overwrite_formulas: bool, notes: list[str]) -> 
     hit = [a1(r, c) for r, c in items if isinstance(f := fs[r - r1][c - c1], str) and f.startswith("=") and f != old[r - r1][c - c1]]
     if hit and not overwrite_formulas:
         raise TableError(f"这些格子里是公式，没有写：{'、'.join(few(hit))}。确实要盖掉公式时用 overwrite_formulas=true。")
-    for i in _range(1, ws.PivotTables().Count + 1):  # WPS 不拦，写进去就把统计结果改假了，一刷新又没了
-        t = ws.PivotTables(i).TableRange2
-        if hit := [a1(r, c) for r, c in items if t.Row <= r < t.Row + t.Rows.Count and t.Column <= c < t.Column + t.Columns.Count]:
-            raise TableError(f"{'、'.join(few(hit, 10))} 在透视表 {ws.PivotTables(i).Name} 里面，数是统计出来的，不能直接写。要改数请改原数据再 refresh_pivots，要改布局用 change_pivot。")
+    # WPS 不拦，写进去就把统计结果改假了，一刷新又没了
+    no_pivot(ws, lambda t, le, bo, ri: "、".join(few((a1(r, c) for r, c in items if t <= r <= bo and le <= c <= ri), 10)),
+             "里面的数是统计出来的，不能直接写。要改数请改原数据再 refresh_pivots，要改布局用 change_pivot。")
     if area.MergeCells is not False:
         for t, le, bo, ri in span(ws, r1, c1, r2, c2, "merge", 10**9):
             bad = [a1(r, c) for r, c in items if t <= r <= bo and le <= c <= ri and (r, c) != (t, le)]
@@ -242,7 +254,7 @@ def put(ctx, b, ws, items: dict, overwrite_formulas: bool, notes: list[str]) -> 
 
     ctx.begin(b)
     # 按「同几列、连续几行」拼成大块一起写
-    parts = blocks(items)
+    parts = by_piece(ws, blocks(items))
     for t, le, bo, ri in parts:
         for c in range(le, ri + 1):
             kinds = {items[r, c].kind for r in range(t, bo + 1)}
@@ -357,12 +369,14 @@ def fix_text_numbers(ctx, path: Path_, sheet: Sheet, range: Rng) -> dict:
             else:
                 left.append(f"{a1(r1 + i, c1 + j)} {v}")
     if todo:
+        no_pivot(ws, lambda t, le, bo, ri: any(t <= r <= bo and le <= c <= ri for r, c in todo), "不能直接改里面的数。")
         ctx.begin(b)
+    starts = {x for x, _ in pieces(ws, r1, r2)}
     # 同一列里挨着的、同是（或同不是）百分比的，合成一段一起写
     parts = []
     for (r, c), (n, pct) in sorted(todo.items(), key=lambda x: (x[0][1], x[0][0])):
         p = parts[-1] if parts else None
-        if p and p[1] == c and p[0] + len(p[3]) == r and p[2] == pct and len(p[3]) < 5000:
+        if p and p[1] == c and p[0] + len(p[3]) == r and p[2] == pct and len(p[3]) < 5000 and r not in starts:
             p[3].append(float(n))
         else:
             parts.append((r, c, pct, [float(n)]))
@@ -395,6 +409,28 @@ def whole(ws, axis, a, n):
 
 def cell_at(axis, i, k):
     return (i, k) if axis == "row" else (k, i)
+
+
+def shift(ws, axis, first, last, act):
+    """插入或删除整行（列）。碰到透视表、数组公式、表满了时，WPS 会什么都不做却说成功了，所以盯着后面一格看它挪没挪。"""
+    from pywintypes import com_error
+    size, most = (extent(ws)[0], ws.Rows.Count) if axis == "row" else (extent(ws)[1], ws.Columns.Count)
+    far = min(max(size, last) + 1, most)
+    mark = ws.Range(a1(*cell_at(axis, far, 1)))
+    err = None
+    try:
+        act(whole(ws, axis, first, last - first + 1))
+        at = mark.Row if axis == "row" else mark.Column
+    except com_error as e:
+        at, err = far, e
+    if at not in (far, far + last - first + 1, far - (last - first + 1)):
+        raise TableError(f"WPS 只动了{line_text(axis, first, last - first + 1)}里的一部分，请 close_book(discard=true) 放弃这次改动。")
+    if at == far:
+        no_pivot(ws, lambda t, le, bo, ri: (t <= last and first <= bo) if axis == "row" else (le <= last and first <= ri),
+                 "WPS 不让从它中间插入或删除，表没有动。请先 delete_pivot，再用 create_pivot 建到单独的工作表。")
+        if size >= most:
+            raise TableError("这张表最后一行（列）有内容，已经满了，插不进去，表没有动。")
+        raise TableError(f"WPS 没有动{line_text(axis, first, last - first + 1)}，多半是这里有成片的数组公式，不能从中间插入或删除。") from err
 
 
 def lines_of(g, axis, i):
@@ -450,7 +486,8 @@ def insert(ctx, path, sheet, axis, before, count, like, rows=None):
         if not f:
             continue
         same = any(k <= len(x) and x[k - 1] == f for x in (other, across))
-        if same or (axis == "row" and not ABOVE.search(f)):
+        # 每行一个的公式总会用到本行的格子；=SUM(支出表[金额])、=SUM(钱) 这种只写一处的汇总不往新行填
+        if same or (axis == "row" and not ABOVE.search(f) and OWN_ROW.search(re.sub(r'"[^"]*"', "", f))):
             fill[k] = f
         else:
             skipped.append(a1(*cell_at(axis, before - 1 if like == "above" else before, k)))
@@ -471,7 +508,7 @@ def insert(ctx, path, sheet, axis, before, count, like, rows=None):
     merges = [m for m in (span(ws, near, 1, near, limit, "merge") if axis == "row" else []) if m[0] == m[2]]
 
     ctx.begin(b)
-    whole(ws, axis, before, count).Insert(-4121 if axis == "row" else -4161, 0 if like == "above" else 1)
+    shift(ws, axis, before, before + count - 1, lambda x: x.Insert(-4121 if axis == "row" else -4161, 0 if like == "above" else 1))
     src = whole(ws, axis, before - 1 if like == "above" else before + count, 1)
     new = whole(ws, axis, before, count)
     if axis == "row":
@@ -484,6 +521,12 @@ def insert(ctx, path, sheet, axis, before, count, like, rows=None):
     if new.EntireRow.Hidden is not False and axis == "row":
         new.EntireRow.Hidden = False
     match_borders(ws, axis, before, count, before - 1 if like == "above" else before + count, len(tmpl))
+    if any("[" in f and re.search(r"\[@|#This Row", f, re.I) for f in fill.values()):  # 本行写法只在超级表里认，要先把新行包进去
+        grow = [lo for lo in ws.ListObjects if like == "above" and lo.Range.Row + lo.Range.Rows.Count == before and not lo.ShowTotals]
+        for lo in grow:
+            lo.Resize(box(ws, lo.Range.Row, lo.Range.Column, before + count - 1, lo.Range.Column + lo.Range.Columns.Count - 1))
+    else:
+        grow = []
     changed = []
     for k, f in fill.items():
         t, z = cell_at(axis, before, k), cell_at(axis, before + count - 1, k)
@@ -493,7 +536,7 @@ def insert(ctx, path, sheet, axis, before, count, like, rows=None):
         rng.FormulaR1C1 = f
         changed.append(f"{addr((*t, *z))} 填入公式 {ws.Range(a1(*t)).Formula}")
     # 插入位置后面那一行，如果原来和前一行是同一个套路（如滚动余额），让它接上新行
-    fixed = []
+    fixed = [f"超级表 {lo.Name} 包进了新行" for lo in grow]
     for k, f in enumerate(down, 1):
         if f and k <= len(up) and up[k - 1] == f:
             cell = ws.Range(a1(*cell_at(axis, before + count, k)))
@@ -501,7 +544,7 @@ def insert(ctx, path, sheet, axis, before, count, like, rows=None):
                 cell.FormulaR1C1 = f
                 fixed.append(f"{a1(*cell_at(axis, before + count, k))} 接上新行：{cell.Formula}")
     # 停在插入位置旁边的合计区域，把新行包进去
-    at_end, manual = like == "above", []
+    at_end, manual, early = like == "above", [], []
     for w in b.wb.Worksheets:
         wn = w.Name
         todo = {}
@@ -513,12 +556,12 @@ def insert(ctx, path, sheet, axis, before, count, like, rows=None):
                 home = (r if axis == "row" else c) if wn == sheet else None
                 g = stretch(f, wn, sheet, axis, before, count, at_end, home)
                 if g == f:
-                    if not at_end and stretch(f, wn, sheet, axis, before, count, True, home) != f:
-                        manual.append(f"{wn}!{a1(r, c)} {f}")
+                    if stretch(f, wn, sheet, axis, before, count, not at_end, home) != f:
+                        (early if at_end else manual).append(f"{wn}!{a1(r, c)} {f}")
                     continue
                 todo[r, c] = f, g
         locked = bool(todo) and w.ProtectContents
-        for t, le, bo, ri in blocks(todo):
+        for t, le, bo, ri in by_piece(w, blocks(todo)):
             part = box(w, t, le, bo, ri)
             cells = [(r, c) for r in _range(t, bo + 1) for c in _range(le, ri + 1)]
             if not locked and part.HasArray is False:
@@ -536,7 +579,10 @@ def insert(ctx, path, sheet, axis, before, count, like, rows=None):
                 f = s.Formula
                 if (g := stretch(f, wn, sheet, axis, before, count, at_end)) != f:
                     s.Formula = g
-                    fixed.append(f"{wn} 的图表 {co.Name} 包进了新行（列）")
+                    if (say := f"{wn} 的图表 {co.Name} 包进了新行（列）") not in fixed:
+                        fixed.append(say)
+    if not fixed:  # 插在第一行明细前面又照着标题行时，合计从下一行才开始算
+        manual += early
     for n in b.wb.Names:
         ref = str(n.RefersTo)
         if (g := stretch(ref, "", sheet, axis, before, count, at_end)) != ref:
@@ -583,7 +629,20 @@ def delete(ctx, path, sheet, axis, first, last):
     hid = hidden_rows(ws, first, last) if axis == "row" else []
     before_err = errors(b.wb)
     ctx.begin(b)
-    whole(ws, axis, first, last - first + 1).Delete()
+    if axis == "row":
+        for lo in ws.ListObjects:
+            t, bo = lo.Range.Row, lo.Range.Row + lo.Range.Rows.Count - 1 - bool(lo.ShowTotals)
+            if t < first <= t + 1 and last >= bo:
+                raise TableError(f"这会把超级表 {lo.Name} 的数据删光，WPS 至少要留一行，删不干净，所以没有动。可以先 remove_table 再删，或留一行用 clear_range 清空。")
+        no_pivot(ws, lambda t, le, bo, ri: t <= last and first <= bo and not (first <= t and bo <= last),
+                 "WPS 不让只删它的一部分，表没有动。请把它放到单独的工作表，或只清空旁边的格子（clear_range）。")
+    for x, y in reversed(pieces(ws, first, last) if axis == "row" else [(first, last)]):
+        try:
+            shift(ws, axis, x, y, lambda z: z.Delete())
+        except TableError as e:
+            if y == last:
+                raise
+            raise TableError(f"{e} 前面已经删了一部分，请 close_book(discard=true) 放弃这次改动。") from None
     fixed = []
     for k, f in enumerate(down, 1):
         if f and k <= len(up) and up[k - 1] == f:
@@ -657,6 +716,7 @@ def sort_range(ctx, path: Path_, sheet: Sheet, range: Annotated[str, Field(descr
             raise TableError(f"排序条件看不懂：{k}")
         order.append((column_of(k["column"], header, c1, c2), bool(k.get("descending"))))
     body = [row[c1 - 1:c2] for row in vals[top - 1:r2]]
+    no_pivot(ws, crosses(top, c1, r2, c2), "不能这样排序。要换透视表的顺序请在 WPS 里点标题上的箭头。")
     if m := span(ws, top, c1, r2, c2, "merge", 5):
         raise TableError(f"数据里有合并单元格（{'、'.join(map(addr, m))}），排序会乱。请先处理合并单元格。")
     if t := [top + i for i, row in enumerate(body) if any(isinstance(v, str) and TOTAL.search(v) for v in row)]:
@@ -733,7 +793,7 @@ def sort_range(ctx, path: Path_, sheet: Sheet, range: Annotated[str, Field(descr
 def add_sheet(ctx, path: Path_, name: Annotated[str, Field(description="新工作表名")]) -> dict:
     """在最后面加一张空白工作表。"""
     b = ctx.book(path)
-    ctx.writable(b)
+    ctx.structure(b)
     check_name(b.wb, name)
     ctx.begin(b)
     b.wb.Worksheets.Add(None, b.wb.Sheets(b.wb.Sheets.Count)).Name = name
@@ -746,7 +806,7 @@ def copy_sheet(ctx, path: Path_, sheet: Sheet, new_name: str,
     """整张复制工作表（格式、公式都带上），放在最后面。复制到别的文件时会指出还连着原文件的公式。"""
     b, ws = ctx.sheet(path, sheet)
     d = ctx.book(to_path) if to_path else b
-    ctx.writable(d)
+    ctx.structure(d)
     check_name(d.wb, new_name)
     before = set(links(d.wb))
     ctx.begin(d)
@@ -762,6 +822,8 @@ def copy_sheet(ctx, path: Path_, sheet: Sheet, new_name: str,
     if more := set(links(d.wb)) - before:
         _, fs = formula_grid(new)
         out["new_external_links"] = {"files": sorted(more), "cells": few(a1(r, c) for r, row in enumerate(fs, 1) for c, f in enumerate(row, 1) if f and "[" in f)}
+    if from_ := [f"{p.Name} ← {str(p.SourceData).lstrip('=')}" for p in pivots(new)]:
+        out["pivots"] = {"note": "复制出来的透视表，统计的还是原来那块数据，没有换成新表的；要统计新表请删掉它，再对新表 create_pivot", "source": from_}
     return out | {"unsaved": True}
 
 
@@ -769,7 +831,7 @@ def copy_sheet(ctx, path: Path_, sheet: Sheet, new_name: str,
 def rename_sheet(ctx, path: Path_, sheet: Sheet, new_name: str) -> dict:
     """给工作表改名，公式里的引用会跟着变。"""
     b, ws = ctx.sheet(path, sheet)
-    ctx.writable(b)
+    ctx.structure(b)
     if new_name.lower() != sheet.lower():
         check_name(b.wb, new_name)
     before = errors(b.wb)
@@ -785,7 +847,7 @@ def delete_sheet(ctx, path: Path_, sheet: Sheet,
                  force: Annotated[bool, Field(description="别的表还在引用它时也删")] = False) -> dict:
     """删除整张工作表。还有别的公式引用它时会先拒绝。用户明确要求删除时才用。"""
     b, ws = ctx.sheet(path, sheet)
-    ctx.writable(b)
+    ctx.structure(b)
     if b.wb.Sheets.Count == 1:
         raise TableError("只剩这一张工作表，不能删")
     used = []
@@ -796,13 +858,31 @@ def delete_sheet(ctx, path: Path_, sheet: Sheet,
                      if f and (f"{sheet}!" in f or f"{sheet}'!" in f)]
     if used and not force:
         raise TableError(f"还有公式在引用「{sheet}」：{'、'.join(few(used, 10))}。删掉后它们会变成 #REF!，确定要删请用 force=true。")
+    also = leans_on(b.wb, sheet)
+    if also and not force:
+        raise TableError(f"还有东西在用「{sheet}」：{'、'.join(few(also, 10))}。删掉后它们就没数据了，确定要删请用 force=true。")
     size = "{}行×{}列".format(*extent(ws))
     ctx.begin(b)
     ws.Delete()
     left = [w.Name for w in b.wb.Sheets]
     if sheet in left:
         raise TableError("没有删掉，工作簿结构可能被保护")
-    return {"deleted": sheet, "size": size, "sheets": left, "broken_formulas": few(used), "unsaved": True}
+    return {"deleted": sheet, "size": size, "sheets": left, "broken_formulas": few(used + also), "unsaved": True}
+
+
+def leans_on(wb, sheet) -> list[str]:
+    """别的表里的图表、透视表、下拉，还有名称，哪些取的是这张表。"""
+    from .view import dropdowns
+    marks = (f"{sheet}!", "'" + sheet.replace("'", "''") + "'!")
+    uses = lambda s: any(re.search(rf"(?<![^\s=(,+\-*/&<>^:]){re.escape(m)}", str(s)) for m in marks)  # noqa: E731
+    out = [f"名称 {n.Name}" for n in wb.Names if n.Visible and uses(n.RefersTo) and str(n.Name).rpartition("!")[0].strip("'").replace("''", "'") != sheet]
+    for w in wb.Worksheets:
+        if w.Name == sheet:
+            continue
+        out += [f"{w.Name} 的透视表 {p.Name}" for p in pivots(w) if uses(p.SourceData)]
+        out += [f"{w.Name} 的图表 {co.Name}" for co in w.ChartObjects() if any(uses(co.Chart.SeriesCollection(i).Formula) for i in _range(1, co.Chart.SeriesCollection().Count + 1))]
+        out += [f"{w.Name}!{where} 的下拉或填写限制" for rules in dropdowns(w) for rule, where in rules.items() if uses(rule)]
+    return out
 
 
 # ---------- 格式 ----------
@@ -849,50 +929,65 @@ def format_range(ctx, path: Path_, sheet: Sheet, range: Rng,
     if border_color and not borders and not border_style and rng.Borders.LineStyle in (None, -4142):
         raise TableError("这里没有边框，或边框不统一，只改颜色会多画出线来。请同时写 border_style，如 thin。")
     ctx.begin(b)
-    if number_format is not None:
-        rng.NumberFormat = number_format
-    if bold is not None:
-        rng.Font.Bold = bold
-    if italic is not None:
-        rng.Font.Italic = italic
-    if font:
-        rng.Font.Name = font
-    if size:
-        rng.Font.Size = size
-    if fc is not None:
-        rng.Font.Color = fc
-    if fill == "none":
-        rng.Interior.Pattern = -4142
-    elif bg is not None:
-        rng.Interior.Color = bg
-    if align:
-        rng.HorizontalAlignment = {"left": -4131, "center": -4108, "right": -4152}[align]
-    if vertical:
-        rng.VerticalAlignment = {"top": -4160, "center": -4108, "bottom": -4107}[vertical]
-    if wrap is not None:
-        rng.WrapText = wrap
-    if borders is False:
-        rng.Borders.LineStyle = -4142
-    elif border_style or borders:
-        line, weight = {"thin": (1, 2), "medium": (1, -4138), "thick": (1, 4), "dash": (-4115, 2), "dot": (-4118, 2), "double": (-4119, None)}[border_style or "thin"]
-        rng.Borders.LineStyle = line
-        if weight and border_style:
-            rng.Borders.Weight = weight
-    if bc is not None:
-        rng.Borders.Color = bc
+    for part in [box(ws, x, c1, y, c2) for x, y in pieces(ws, r1, r2)]:
+        if number_format is not None:
+            part.NumberFormat = number_format
+        if bold is not None:
+            part.Font.Bold = bold
+        if italic is not None:
+            part.Font.Italic = italic
+        if font:
+            part.Font.Name = font
+        if size:
+            part.Font.Size = size
+        if fc is not None:
+            part.Font.Color = fc
+        if fill == "none":
+            part.Interior.Pattern = -4142
+        elif bg is not None:
+            part.Interior.Color = bg
+        if align:
+            part.HorizontalAlignment = {"left": -4131, "center": -4108, "right": -4152}[align]
+        if vertical:
+            part.VerticalAlignment = {"top": -4160, "center": -4108, "bottom": -4107}[vertical]
+        if wrap is not None:
+            part.WrapText = wrap
+        if borders is False:
+            part.Borders.LineStyle = -4142
+        elif border_style or borders:
+            line, weight = {"thin": (1, 2), "medium": (1, -4138), "thick": (1, 4), "dash": (-4115, 2), "dot": (-4118, 2), "double": (-4119, None)}[border_style or "thin"]
+            part.Borders.LineStyle = line
+            if weight and border_style:
+                part.Borders.Weight = weight
+        if bc is not None:
+            part.Borders.Color = bc
     if merge is not None:
         rng.Merge() if merge else rng.UnMerge()
-    if column_width:
-        rng.ColumnWidth = column_width
-    if row_height:
-        rng.RowHeight = row_height
-    if autofit:
-        rng.EntireColumn.AutoFit()
-    if autofit_rows:
-        rng.EntireRow.AutoFit()
+    kept = []  # 给隐藏的行列设宽高，WPS 会把它们放出来，所以跳过
+    if column_width or autofit:
+        hid = {c for _, x, _, y in span(ws, r1, c1, r1, c2, "col", 10**9) for c in _range(x, y + 1)}
+        kept += [f"{col_name(c)} 列" for c in sorted(hid)]
+        for c in _range(c1, c2 + 1) if hid else [None]:
+            part = rng if c is None else box(ws, r1, c, r2, c)
+            if c in hid:
+                continue
+            if autofit:
+                part.EntireColumn.AutoFit()
+            else:
+                part.ColumnWidth = column_width
+    if row_height or autofit_rows:
+        hid = set(hidden_rows(ws, r1, r2))
+        kept += [f"第 {x} 行" for x in runs(sorted(hid))]
+        shown = [tuple(map(int, (x.split("-") * 2)[:2])) for x in runs(r for r in _range(r1, r2 + 1) if r not in hid)] if hid else [(r1, r2)]
+        for x, y in shown:
+            part = box(ws, x, c1, y, c2)
+            if autofit_rows:
+                part.EntireRow.AutoFit()
+            else:
+                part.RowHeight = row_height
     if grid(rng, "Formula") != old:
         raise TableError("改格式后内容变了，请 close_book(discard=true) 放弃这次改动。")
-    return {"formatted": addr((r1, c1, r2, c2)), "sample": rng.Cells(1, 1).Text, "unsaved": True}
+    return {"formatted": addr((r1, c1, r2, c2)), "sample": rng.Cells(1, 1).Text} | ({"kept_hidden": f"{'、'.join(few(kept, 10))} 是隐藏的，没有动"} if kept else {}) | {"unsaved": True}
 
 
 # ---------- 保存 ----------

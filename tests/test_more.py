@@ -272,8 +272,165 @@ async def scoped():
     ok("文件里两个本表名称", list(f[S].defined_names) == ["额"] and list(f["别的"].defined_names) == ["额"] and not list(f.defined_names))
 
 
+async def traps():
+    """WPS 不报错、其实没做或只做了一半的地方"""
+    hide = dict(range="A1:D6", conditions=[{"column": "部门", "values": ["教务处"]}])
+    p = book("筛选.xlsx")
+    kw = dict(path=p, sheet=S)
+    await c("filter_range", **kw, **hide)
+    await c("write_range", **kw, start="C2", rows=[[i, i * 10] for i in range(1, 6)])
+    await c("format_range", **kw, range="B2:B6", fill="#FF0000")
+    r = await c("clear_range", **kw, range="D2:D4")
+    ok("筛选中：写入、清空都没跳过隐藏行", "mismatch" not in r and "ERR" not in r, r)
+    r = await c("delete_rows", **kw, first=4, last=5)
+    w = openpyxl.load_workbook(await save(p))[S]
+    got = [[x.value for x in r[2:4]] for r in w.iter_rows(min_row=2)]
+    ok("筛选中：删行删干净", got == [[1, None], [2, None], [5, 50]], got)
+    ok("筛选中：格式都设上", all(w[f"B{i}"].fill.fgColor.rgb == "FFFF0000" for i in (2, 3, 4)))
+    p = book("筛选跨表.xlsx", more=lambda wb: [wb["别的"].append([n, f"=SUM('{S}'!C2:C6)"]) for n in "甲乙甲乙"])
+    await c("filter_range", path=p, sheet="别的", range="A1:B5", conditions=[{"column": "A", "values": ["甲"]}])
+    r = await c("insert_rows", path=p, sheet=S, before=7, rows=[["新", "3月", 1, 1]])
+    v = (await c("read_range", path=p, sheet="别的", range="B2:B5"))["rows"]
+    ok("别的表筛选着，隐藏行里的合计也跟着扩", [x[0] for x in v.values()] == [2450.5] * 4, [r, v])
+
+    p = book("挡路.xlsx")
+    kw["path"] = p
+    r = await c("create_pivot", **kw, range="A1:D6", rows=["部门"], values=[{"column": "金额"}], at="F2")
+    was = await c("read_range", **kw, range="A1:G8")
+    for name, tool, args in (("加行", "insert_rows", dict(before=4, rows=[["x", "y", 1, 1]])), ("删行", "delete_rows", dict(first=4, last=4)), ("删列", "delete_columns", dict(first="G", last="G")),
+                             ("清空", "clear_range", dict(range="G3")), ("排序", "sort_range", dict(range="F2:G5", keys=[{"column": "G"}]))):
+        r = await c(tool, **kw, **args)
+        ok(f"透视表挡着时{name}：拒绝，一格没变", "透视表" in r.get("ERR", "") and await c("read_range", **kw, range="A1:G8") == was, r)
+    ok("在透视表上面加行可以", "ERR" not in await c("insert_rows", **kw, before=1))
+    p = book("数组.xlsx")
+    kw["path"] = p
+
+    def arr(x):
+        x.book(str(p)).wb.Worksheets(S).Range("F2:F4").FormulaArray = "=C2:C4*2"
+    await engine.run(arr)
+    was = await c("read_range", **kw, range="A1:F8")
+    for tool, args in (("insert_rows", dict(before=3, rows=[["x"]])), ("delete_rows", dict(first=3, last=3))):
+        r = await c(tool, **kw, **args)
+        ok(f"数组公式挡着时 {tool}：拒绝，一格没变", "数组" in r.get("ERR", "") and await c("read_range", **kw, range="A1:F8") == was, r)
+    p = book("满.xlsx", more=lambda wb: wb[S].__setitem__("A1048576", "底"))
+    r = await c("insert_rows", path=p, sheet=S, before=3, rows=[["x"]])
+    ok("表满了不能插", "满" in r.get("ERR", ""), r)
+
+    p = book("隐藏.xlsx", more=lambda wb: [setattr(wb[S].row_dimensions[r], "hidden", True) for r in (3, 4)] + [setattr(wb[S].column_dimensions["B"], "hidden", True)])
+    kw["path"] = p
+    for args in (dict(row_height=30), dict(autofit_rows=True), dict(column_width=12), dict(autofit=True)):
+        r = await c("format_range", **kw, range="A1:D6", **args)
+        i = await c("inspect_sheet", **kw)
+        ok(f"{list(args)[0]} 不会把隐藏的行列放出来", i.get("hidden_rows") == ["3-4"] and i.get("hidden_columns") == ["B:B"] and "kept_hidden" in r, [r, i])
+    p = book("隐藏表.xlsx", more=lambda wb: setattr(wb[S], "sheet_state", "hidden"))
+    kw["path"] = p
+    r = [await c("limit_input", **kw, range="C2:C6", kind="decimal", op=">", value=60), await c("highlight", **kw, range="C2:C6", when={"op": ">", "value": 500})]
+    ok("隐藏的工作表也能设限制和标色", r[0].get("already_wrong") == ["C5 50"] and r[1].get("cells") == ["C2", "C3"], r)
+    ok("设完还是隐藏的", openpyxl.load_workbook(await save(p))[S].sheet_state == "hidden")
+
+    p = book("规则.xlsx")
+    kw["path"] = p
+    await c("highlight", **kw, range="C2:C6", when={"op": ">", "value": 500}, fill="#FFFF00", bold=True)
+    was = (await c("inspect_sheet", **kw))["highlights"]
+    r = await c("highlight", **kw, range="C2:C6", when={"formula": "SUM((C2"}, replace=1)
+    ok("公式写错时原来的规则还在", "没有动" in r.get("ERR", "") and (await c("inspect_sheet", **kw))["highlights"] == was, r)
+    await c("highlight", **kw, range="C2:C6", when={"op": ">", "value": 90}, replace=1)
+    x = [r for rs in openpyxl.load_workbook(await save(p))[S].conditional_formatting._cf_rules.values() for r in rs]
+    ok("只改条件，颜色和粗体照旧", len(x) == 1 and "90" in x[0].formula[0] and x[0].dxf.fill.bgColor.rgb == "FFFFFF00" and x[0].dxf.font.b is True, x)
+
+    p = book("删表.xlsx")
+    kw["path"] = p
+    await c("create_pivot", **kw, range="A1:D6", rows=["部门"], values=[{"column": "金额"}], new_sheet="透")
+    await c("name_range", **kw, range="C2:C6", name="钱")
+    await c("set_dropdown", path=p, sheet="别的", range="B1:B9", source=f"{S}!A2:A6")
+    r = await c("delete_sheet", **kw)
+    ok("删表前指出透视表、名称、下拉还在用它", all(x in r.get("ERR", "") for x in ("透视表", "钱", "下拉")), r)
+    ok("没人用的表直接删", "ERR" not in await c("delete_sheet", path=p, sheet="别的"))
+    wb = openpyxl.Workbook(write_only=True)
+    ws = wb.create_sheet(S)
+    for i in range(65600):
+        ws.append([i])
+    wb.save(W / "长.xlsx")
+    r = await c("save_book", path=W / "长.xlsx", as_path=W / "长.xls")
+    ok("放不下的不存成 .xls", "65536" in r.get("ERR", "") and not (W / "长.xls").exists(), r)
+
+
+async def stars():
+    """带 * ? 的规格名，勾一项、两项、三项都要筛对"""
+    vs = ["A4*80g", "A3*70g", "甲", "12", "?", "=1", "~x"]
+    p = book("星号.xlsx", [["规格"]] + [[v] for v in vs * 2], lambda wb: [setattr(x[0], "data_type", "s") for x in wb[S].iter_rows(min_row=2)])
+    for pick in (vs[:1], vs[:2], vs[:3], ["甲", "?", "~x"], ["?"], ["?", "甲"], ["~x"], ["=1", "A4*80g", "12"], vs):
+        r = await c("filter_range", path=p, sheet=S, range="A1:A15", conditions=[{"column": "规格", "values": pick}])
+        ok(f"筛 {'、'.join(pick)}", r.get("visible_rows") == 2 * len(pick), r)
+
+
+async def mixed():
+    """加行加列时，横着的一行、竖着的一列不能被扩成两行两列；超级表、透视表混着用"""
+    from openpyxl.chart import BarChart, Reference
+    from openpyxl.workbook.protection import WorkbookProtection
+
+    def more(wb):
+        o, ws = wb["别的"], wb[S]
+        o["A1"], o["A2"], o["A3"] = f"=SUM('{S}'!C2:C6)", f"=SUM('{S}'!C4:D4)", f"=SUM('{S}'!C2:D6)"
+        b = BarChart()
+        b.add_data(Reference(ws, min_col=3, max_col=4, min_row=6), from_rows=True)
+        b.set_categories(Reference(ws, min_col=3, max_col=4, min_row=1))
+        ws.add_chart(b, "H2")
+    p = book("方向.xlsx", more=more)
+    kw = dict(path=p, sheet=S)
+
+    async def now():
+        r = await c("read_range", path=p, sheet="别的", range="A1:A3", formulas=True)
+        return [x[0].split("!")[1].strip(")") for x in r["rows"].values()]
+    await c("insert_columns", **kw, before="D")
+    ok("插列：竖着加的不变，横着加的扩", await now() == ["C2:C6", "C4:E4", "C2:E6"], await now())
+    await c("insert_rows", **kw, before=5)
+    r = await c("insert_rows", **kw, before=8)
+    ok("插行：竖着加的扩，横着的一行不变", await now() == ["C2:C8", "C4:E4", "C2:E8"], [await now(), r])
+    r = await c("insert_rows", **kw, before=2, like="above")
+    ok("插在第一行明细前又照着标题：提醒合计没算进去", "C3:C9" in json.dumps(r, ensure_ascii=False), r)
+    x = await engine.run(lambda x: x.book(str(p)).wb.Worksheets(S).ChartObjects(1).Chart.SeriesCollection(1).Formula)
+    ok("按行画的图没被扩成两行", "$C$1:$E$1" in x and "$C$8:$E$8" in x, x)
+
+    p = book("超级表.xlsx", [r + (["人均"] if i == 0 else [None]) for i, r in enumerate(ROWS)])
+    kw["path"] = p
+    await c("make_table", **kw, range="A1:E6", name="支出表")
+    await c("write_range", **kw, start="E2", rows=[[{"formula": "支出表[[#This Row],[金额]]/支出表[[#This Row],[人次]]"}]] * 5)
+    await c("fill_cells", **kw, cells={"G3": {"formula": "SUM(支出表[人均])"}})
+    r = [await c("insert_rows", **kw, before=4, rows=[["新", "3月", 10, 2]]), await c("insert_rows", **kw, before=8, rows=[["尾", "3月", 20, 4]])]
+    v = (await c("read_range", **kw, range="A1:G9"))["rows"]
+    ok("超级表中间、末尾加行：本行公式接上，旁边的汇总不往下抄", v["4"][4] == 5 and v["8"][4] == 5 and v["4"][5:] == [] and (await c("inspect_sheet", **kw))["tables"][0]["range"] == "A1:E8", [r, v])
+    for a in ("A1:E5", "A1:D8"):
+        r = await c("change_table", **kw, table="支出表", range=a)
+        ok(f"改成 {a} 会弄坏公式：拒绝", "公式" in r.get("ERR", "") and (await c("read_range", **kw, range="A1:G9"))["rows"] == v, r)
+    r = await c("delete_rows", **kw, first=2, last=8)
+    ok("超级表数据不能删光", "至少要留一行" in r.get("ERR", ""), r)
+    r = await c("filter_range", **kw, range="A1:E6", conditions=[{"column": "部门", "values": ["教务处"]}])
+    ok("筛选范围和超级表对不上：说清楚", "A1:E8" in r.get("ERR", ""), r)
+
+    p = book("相近.xlsx", [["部门", "日期", "金额"], ["甲 ", datetime(2026, 1, 3), 10], ["甲", datetime(2026, 1, 3), 20], ["乙", datetime(2026, 2, 3), 30], [None, None, 40]])
+    kw["path"] = p
+    r = await c("create_pivot", **kw, range="A1:C5", rows=["部门"], values=[{"column": "金额"}], new_sheet="透")
+    ok("只差空格的部门：照建，提醒是两组", "4 组" in r.get("check", "") and "「甲 」" in r.get("look_alike", ""), r)
+    n = r.get("pivot")
+    r = await c("change_pivot", path=p, sheet="透", pivot=n, rows=["日期"])
+    ok("按日期逐组核对", "3 组" in r.get("check", ""), r)
+    r = await c("change_pivot", path=p, sheet="透", pivot=n, rows=["部门"], columns=["日期"], values=[{"column": "金额"}, {"column": "金额", "how": "count"}])
+    ok("行列都有、两项统计", "ERR" not in r and r["preview"][-1][-2:] == [100, 4], r)
+    r = await c("change_pivot", path=p, sheet="透", pivot=n, filters=["日期"])
+    ok("从列挪到筛选", "ERR" not in r and r["preview"][-1] == ["总计", 100, 4], r)
+    await c("fill_cells", **kw, cells={"C1": "实付"})
+    r = await c("refresh_pivots", path=p)
+    ok("标题改名后不硬刷新", "金额" in r.get("ERR", "") and (await c("read_range", path=p, sheet="透", range="A3:C8"))["rows"]["8"] == ["总计", 100, 4], [r, await c("read_range", path=p, sheet="透", range="A1:C8")])
+
+    p = book("结构保护.xlsx", more=lambda wb: setattr(wb, "security", WorkbookProtection(lockStructure=True)))
+    r = [await c("add_sheet", path=p, name="n"), await c("copy_sheet", path=p, sheet=S, new_name="n"), await c("rename_sheet", path=p, sheet=S, new_name="n"), await c("delete_sheet", path=p, sheet="别的"),
+         await c("create_pivot", path=p, sheet=S, range="A1:D6", rows=["部门"], values=[{"column": "金额"}], at="H2")]
+    ok("工作簿结构保护：都说清楚", all("结构被保护" in x.get("ERR", "") for x in r), r)
+
+
 async def main():
-    for t in (limits, looks, charts, pivots, colours, tables, scoped):
+    for t in (limits, looks, charts, pivots, colours, tables, scoped, traps, mixed, stars):
         if len(sys.argv) > 1 and t.__name__ not in sys.argv[1:]:
             continue
         t0 = time.time()

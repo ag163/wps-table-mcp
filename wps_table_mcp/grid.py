@@ -114,6 +114,41 @@ def hidden_rows(ws, r1, r2) -> list[int]:
     return sorted(out)
 
 
+def whole_only(ws, r1, r2, what):
+    """透视表所在的行有被筛掉的，WPS 就不让动它。"""
+    if len(pieces(ws, r1, r2)) > 1:
+        raise TableError(f"这张表正在筛选，{what}所在的第 {r1}-{r2} 行里有被筛掉的，WPS 不让动。请先用 filter_range 取消筛选（conditions 写 []），改完再筛。")
+
+
+def pieces(ws, r1, r2) -> list[tuple[int, int]]:
+    """正在筛选时，WPS 对一整块写入、清空、设格式、删行，都只动看得见的行，还不报错。
+    把这几行切成一段段「全看得见」或「全藏着」的，分开动手就都有效；没在筛选时就是一整段。"""
+    if not (ws.FilterMode or any(lo.ShowAutoFilter and lo.AutoFilter.FilterMode for lo in ws.ListObjects)):
+        return [(r1, r2)]
+    hid, out = set(hidden_rows(ws, r1, r2)), []
+    for r in range(r1, r2 + 1):
+        if out and (r in hid) == (r - 1 in hid):
+            out[-1][1] = r
+        else:
+            out.append([r, r])
+    if len(out) > 3000:
+        raise TableError("这张表正在筛选，藏起来的行太零碎，这样改会很慢。请先用 filter_range 取消筛选（conditions 写 []），改完再筛。")
+    return [tuple(x) for x in out]
+
+
+def no_pivot(ws, hit, why):
+    """hit(行1, 列1, 行2, 列2) 说这块区域碰到了透视表，就拒绝。"""
+    for i in range(1, ws.PivotTables().Count + 1):
+        pt = ws.PivotTables(i)
+        t = pt.TableRange2
+        if x := hit(t.Row, t.Column, t.Row + t.Rows.Count - 1, t.Column + t.Columns.Count - 1):
+            raise TableError(f"{x + ' ' if isinstance(x, str) else '这块区域'}碰到了透视表 {pt.Name}（{t.Address.replace('$', '')}），{why}")
+
+
+def crosses(r1, c1, r2, c2):
+    return lambda t, le, bo, ri: r1 <= bo and t <= r2 and c1 <= ri and le <= c2
+
+
 def runs(nums) -> list[str]:
     """[3,4,5,9] → ['3-5','9']"""
     out = []
@@ -188,6 +223,10 @@ def stretch(formula, own, target, axis, edge, count, at_end, home=None):
         if m["str"] or not m["r2"] or _sheet_of(m, own) != target:
             return m[0]
         a, b = num(m[lo]), num(m[hi])
+        # SUM(B2:B9) 是竖着加的，插列时不能扩成两列；B5:F5 是横着的一行（合计、标题、图表的系列），插行时也不能扩成两行
+        r1, r2, c1, c2 = m["r1"].strip("$"), m["r2"].strip("$"), m["c1"].strip("$"), m["c2"].strip("$")
+        if a == b and (axis == "col" or (r1 == r2 and c1 != c2)):
+            return m[0]
         # 累计公式 SUM($C$3:C8) 停在自己这一行，不能往后伸；带 $ 的那一头是固定起点，要跟着伸
         edge_ref = m[hi if at_end else lo]
         if home == num(edge_ref) and not edge_ref.startswith("$"):

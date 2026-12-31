@@ -8,7 +8,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Field
 
 from .grid import (TOTAL, addr, box, column_of, errors, extent, few, formula_grid, grid, hidden_rows, new_errors, runs, span,
-                   titles)
+                   crosses, no_pivot, pieces, titles)
 from .registry import Path_, Rng, Sheet, tool
 from .values import TableError, a1, dec, from_wps, parse_date, parse_number, parse_range, to_serial
 
@@ -31,7 +31,8 @@ def clear_range(ctx, path: Path_, sheet: Sheet, range: Rng,
         merged = [addr(m) for m in span(ws, r1, c1, r2, c2, "merge", 40)]
         dates = [a1(r1 + i, c1 + j) for i, row in enumerate(shown) for j, v in enumerate(row) if isinstance(v, datetime)]
         ctx.begin(b)
-        rng.ClearFormats()
+        for x, y in pieces(ws, r1, r2):
+            box(ws, x, c1, y, c2).ClearFormats()
         if grid(rng, "Formula") != fs:
             raise TableError("清格式后内容变了，请 close_book(discard=true) 放弃这次改动。")
         out = {"formats_cleared": addr((r1, c1, r2, c2))}
@@ -47,9 +48,12 @@ def clear_range(ctx, path: Path_, sheet: Sheet, range: Rng,
     gone = [f"{a1(r1 + i, c1 + j)} {from_wps(v, shown[i][j])}" for i, row in enumerate(vals) for j, v in enumerate(row) if v not in (None, "")]
     if not gone and not has and what == "contents":
         return {"cleared": 0, "note": "本来就是空的"}
+    no_pivot(ws, crosses(r1, c1, r2, c2), "不能只清一部分。要去掉整个透视表请用 delete_pivot。")
     before = errors(b.wb)
     ctx.begin(b)
-    rng.ClearContents() if what == "contents" else rng.Clear()
+    for x, y in pieces(ws, r1, r2):
+        part = box(ws, x, c1, y, c2)
+        part.ClearContents() if what == "contents" else part.Clear()
     ctx.calc()
     if any(v is not None for row in grid(rng) for v in row):
         raise TableError("有些格子没有清掉，请 close_book(discard=true) 放弃这次改动。")
@@ -184,6 +188,11 @@ def filter_range(ctx, path: Path_, sheet: Sheet, range: Annotated[str, Field(des
         plan.append((c, rows, cond))
     if not keep:
         return {"visible_rows": 0, "note": "没有符合条件的行，没有设筛选"}
+    for lo in ws.ListObjects:
+        t = lo.Range
+        whole_ = t.Row, t.Column, t.Row + t.Rows.Count - 1 - bool(lo.ShowTotals), t.Column + t.Columns.Count - 1
+        if crosses(r1, c1, r2, c2)(*whole_) and (r1, c1, r2, c2) != whole_:
+            raise TableError(f"这里是超级表「{lo.Name}」，它自带筛选，range 要正好写它的范围 {addr(whole_)}。")
     replaced = ws.AutoFilter.Range.Address.replace("$", "") if ws.AutoFilterMode else None
 
     ctx.begin(b)
@@ -202,7 +211,9 @@ def filter_range(ctx, path: Path_, sheet: Sheet, range: Annotated[str, Field(des
         for i in rows:
             v = vals[i][c - c1]
             if v not in out:
-                out[v] = ws.Range(a1(r1 + 1 + i, c)).Text if type(v) is float else re.sub(r"^=|([*?])", lambda m: "==" if m[0] == "=" else "~" + m[0], str(v)) if v else "="
+                out[v] = ws.Range(a1(r1 + 1 + i, c)).Text if type(v) is float else re.sub("^=", "==", str(v)) if v else "="
+        if len(set(out.values())) <= 2:  # 两项以内时 WPS 把 * 和 ? 当通配符，要转义；三项以上又按原文比，不能转义
+            out = {v: re.sub(r"[*?]", r"~\g<0>", t) if isinstance(v, str) else t for v, t in out.items()}
         return tuple(sorted(set(out.values())))
 
     left = all_rows
@@ -398,13 +409,8 @@ def limit_input(ctx, path: Path_, sheet: Sheet, range: Rng,
             raise TableError("value 比 value2 大，写反了")
     code = LIMITS[kind][0]
     args = [code, {"stop": 1, "warning": 2, "info": 3}[strict], LIMIT_OPS[op] if op else 1, f1] + ([f2] if two else [])
-    was = b.wb.ActiveSheet
     ctx.begin(b)
-    b.wb.Activate()
-    ws.Activate()
-    here = ctx.app.ActiveCell.Address
-    ws.Range(a1(r1, c1)).Select()  # 公式里的行号按选中的格子算
-    try:
+    with ctx.standing(b, ws, a1(r1, c1)):  # 公式里的行号按选中的格子算
         rng.Validation.Delete()
         try:
             rng.Validation.Add(*args)
@@ -413,9 +419,6 @@ def limit_input(ctx, path: Path_, sheet: Sheet, range: Rng,
         v = rng.Validation
         v.IgnoreBlank, v.ShowError = True, True
         hints(v, prompt, message)
-    finally:
-        ws.Range(here).Select()
-        was.Activate()
     v = ws.Range(a1(r1, c1)).Validation
     if v.Type != code or op and v.Operator != LIMIT_OPS[op]:
         raise TableError("填写限制没有设成功")
@@ -453,8 +456,8 @@ def describe(v) -> str:
         return f"公式 {v.Formula1}"
     op = {n: t for t, n in LIMIT_OPS.items()}.get(v.Operator, "")
     if op in ("between", "not_between"):
-        return f"{name}{'' if op == 'between' else '不'}在 {v.Formula1} ~ {v.Formula2} 之间"
-    return f"{name} {op} {v.Formula1}"
+        return f"{name}{'' if op == 'between' else '不'}在 {str(v.Formula1).lstrip('=')} ~ {str(v.Formula2).lstrip('=')} 之间"
+    return f"{name} {op} {str(v.Formula1).lstrip('=')}"
 
 
 def dropdowns(ws) -> tuple[dict[str, str], dict[str, str]]:

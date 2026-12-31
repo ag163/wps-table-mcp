@@ -92,6 +92,28 @@ def make_table(ctx, path: Path_, sheet: Sheet, range: Annotated[str, Field(descr
     return {"table": name, "range": addr((r1, c1, r2, c2)), "columns": head, "check": "内容和公式都没变", "unsaved": True}
 
 
+def leaving(wb, lo, x, r2, c1, c2):
+    """改范围后，被移出去的行里的本行公式、用到被移出去的列的公式。"""
+    out = []
+    top, le, bo, ri = x.Row, x.Column, x.Row + x.Rows.Count - 1, x.Column + x.Columns.Count - 1
+    heads = grid(lo.HeaderRowRange)[0]
+    lost = [str(h) for i, h in enumerate(heads) if not c1 <= le + i <= c2]
+    for w in wb.Worksheets:
+        inside, wn = w.Name == lo.Parent.Name, w.Name
+        _, fs = formula_grid(w)
+        for r, row in enumerate(fs, 1):
+            for c, f in enumerate(row, 1):
+                if not f or "[" not in f:
+                    continue
+                mine = inside and top < r <= bo and le <= c <= ri
+                if not mine and not re.search(rf"(?<![\w.]){re.escape(lo.Name)}\[", f, re.I):
+                    continue
+                goes = mine and not (r <= r2 and c1 <= c <= c2) and re.search(r"\[@|#This Row", f, re.I)
+                if goes or any(re.search(rf"\[@?{re.escape(h)}\]", f, re.I) for h in lost):
+                    out.append(f"{wn}!{a1(r, c)} {f}")
+    return out
+
+
 def style_of(lo):
     s = lo.TableStyle
     return str(getattr(s, "Name", s) or "")
@@ -121,6 +143,9 @@ def change_table(ctx, path: Path_, sheet: Sheet, table: Annotated[str, Field(des
             raise TableError("这个超级表开着自带的汇总行，请先在 WPS 里关掉汇总行再改范围")
         if lo.ShowAutoFilter and lo.AutoFilter.FilterMode:
             raise TableError("超级表正在筛选，请先用 filter_range 取消（conditions 写 []）")
+        left = leaving(b.wb, lo, x, r2, c1, c2)
+        if left:
+            raise TableError(f"这样改会让公式出错，没有动：{'、'.join(few(left, 10))}。请先把这些公式改成普通的格子写法（如 =C6/D6），或 remove_table 后重新建。")
     ctx.begin(b)
     restored = []
     if range:
