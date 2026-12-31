@@ -105,3 +105,7 @@ uv run --directory C:\tools\wps-table-mcp --group test python tests/test_fuzz.py
 - 本项目：由 [ag163](https://github.com/ag163) 于 2026 年 12 月二次开发，同样以 [AGPL-3.0-only](LICENSE) 发布
 - 本项目和金山办公（WPS）、原作者都没有隶属关系；出了问题请在本仓库提，不要去打扰原作者
 - 不提供任何担保。处理重要表格前请自己留一份备份
+
+## 友情链接
+
+- [LINUX DO](https://linux.do/)：本项目认可 LINUX DO 社区
