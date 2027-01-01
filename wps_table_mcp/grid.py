@@ -208,6 +208,37 @@ def refs(formula: str, own: str):
         yield _sheet_of(m, own), r1, c1, r2, c2, bool(m["r2"])
 
 
+_PART = r"(?:R(?:\[-?\d+\]|\d+)?C(?:\[-?\d+\]|\d+)?|R(?:\[-?\d+\]|\d+)|C(?:\[-?\d+\]|\d+))"
+_RC = re.compile(
+    r'(?P<str>"(?:[^"]|"")*")'
+    r"|(?P<sheet>(?:'(?:[^']|'')+'|[^\s!'\"(),+\-*/&=<>^:;{}\[\]]+)!)?"
+    rf"(?<![\w.\]])(?P<ref>{_PART}(?::{_PART})?)(?![\w(.!\[])")
+
+
+def moved(f, own, target, axis, edge, count, at_end=None):
+    """插入前记下的公式（R1C1 写法）里，写死的行号（列号）在插入位置之后的，要跟着往后挪，如占比 =B5/B$20 里的合计那一行。
+    at_end 给往新行里填的公式用：写死的区域正好停在插入位置旁边的（如 SUM(B$3:B$16)），顺便把新行包进去。"""
+    num = re.compile(r"(?<=R)\d+" if axis == "row" else r"(?<=C)\d+")
+    cross = re.compile(r"C.*" if axis == "row" else r"R(?:\[-?\d+\]|\d+)?")
+
+    def sub(m):
+        if m["str"] or _sheet_of(m, own) != target:
+            return m[0]
+        ends = m["ref"].split(":")
+        at = [int(n[0]) if (n := num.search(x)) else None for x in ends]
+        new = [n and (n + count if n >= edge else n) for n in at]
+        if at_end is not None and len(ends) == 2 and all(re.match("R.*C", x) for x in ends):
+            over = [x[0] if (x := cross.search(e)) else "" for e in ends]
+            # 横着的一行（插列时是竖着的一列）不能扩成两行，和 stretch 一样
+            if not (at[0] is not None and at[0] == at[1] and (axis == "col" or over[0] != over[1])):
+                if at_end and at[1] == edge - 1:
+                    new[1] += count
+                elif not at_end and at[0] == edge:
+                    new[0] = edge
+        return (m["sheet"] or "") + ":".join(num.sub(str(n), x) if n else x for n, x in zip(new, ends))
+    return _RC.sub(sub, f)
+
+
 def stretch(formula, own, target, axis, edge, count, at_end, home=None):
     """区域正好停在插入位置旁边时，把新行（列）包进去。home 是公式自己所在的行（列）。"""
     lo, hi = ("r1", "r2") if axis == "row" else ("c1", "c2")

@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from .values import TableError
+from .values import TableError, use_dates
 
 EXTS = {".xlsx": 51, ".xlsm": 52, ".xls": 56, ".et": None}
 OLE = b"\xd0\xcf\x11\xe0"
@@ -28,6 +28,7 @@ class Book:
     dirty: bool = False
     ours: bool = False  # 本服务新建或另存出来的，再保存不用备份
     backed_up: str | None = None
+    mac: bool = False  # 1904 日期系统
 
 
 @dataclass
@@ -249,6 +250,7 @@ class Ctx:
         import pywintypes
         p = norm(path)
         if b := self.s.books.get(key(p)):
+            use_dates(b.mac)
             return b
         ext = os.path.splitext(p)[1].lower()
         if ext in (".csv", ".tsv", ".txt"):
@@ -276,7 +278,8 @@ class Ctx:
             if e.hresult in DEAD or not self.engine._alive():
                 raise
             raise TableError(f"打不开 {os.path.basename(p)}：文件可能损坏，或设了修改密码。") from None
-        b = Book(p, wb, read_only)
+        b = Book(p, wb, read_only, mac=bool(wb.Date1904))
+        use_dates(b.mac)
         self.s.books[key(p)] = b
         return b
 
@@ -315,8 +318,18 @@ class Ctx:
         wb.Worksheets(1).Name = sheet
         wb.SaveAs(p, fmt)
         b = Book(p, wb, False, ours=True)
+        use_dates(False)
         self.s.books[key(p)] = b
         return b
+
+    def fits_xls(self, b: Book, dst: str):
+        """旧格式放不下的行列，WPS 存的时候会直接丢掉，一声不吭。"""
+        if not dst.lower().endswith((".xls", ".et")):
+            return
+        for w in b.wb.Worksheets:
+            r, c = w.UsedRange.Row + w.UsedRange.Rows.Count - 1, w.UsedRange.Column + w.UsedRange.Columns.Count - 1
+            if r > 65536 and self.app.WorksheetFunction.CountA(w.Range(f"65537:{r}")) or c > 256 and self.app.WorksheetFunction.CountA(w.Range(w.Cells(1, 257), w.Cells(r, c))):
+                raise TableError(f"「{w.Name}」有 {r} 行、{c} 列，.xls 最多放 65536 行、256 列，多出来的会丢。请用 as_path 存成 .xlsx。")
 
     def save(self, path: str, as_path: str | None, overwrite: bool) -> dict:
         b = self.book(path)
@@ -325,6 +338,7 @@ class Ctx:
             self.writable(b)
             if not overwrite and not b.ours:
                 raise TableError("默认不覆盖原文件。请给 as_path 另存；用户明确要改原文件时才用 overwrite_original=true（会自动先备份）。")
+            self.fits_xls(b, b.path)
             if not b.backed_up and not b.ours:
                 p = Path(b.path)
                 b.backed_up = str(p.with_name(f"{p.stem}.备份-{datetime.now():%Y%m%d-%H%M%S}{p.suffix}"))
@@ -343,11 +357,7 @@ class Ctx:
                 raise TableError(f"文件夹不存在：{os.path.dirname(dst)}")
             if ext == ".xlsx" and b.wb.HasVBProject:
                 raise TableError("这个文件带宏，存成 .xlsx 会丢掉宏，请存成 .xlsm。")
-            if ext == ".xls":  # 旧格式放不下的行列，WPS 会直接丢掉，一声不吭
-                for w in b.wb.Worksheets:
-                    r, c = w.UsedRange.Row + w.UsedRange.Rows.Count - 1, w.UsedRange.Column + w.UsedRange.Columns.Count - 1
-                    if r > 65536 and self.app.WorksheetFunction.CountA(w.Range(f"65537:{r}")) or c > 256 and self.app.WorksheetFunction.CountA(w.Range(w.Cells(1, 257), w.Cells(r, c))):
-                        raise TableError(f"「{w.Name}」有 {r} 行、{c} 列，.xls 最多放 65536 行、256 列，多出来的会丢。请存成 .xlsx。")
+            self.fits_xls(b, dst)
             old = b.path
             b.wb.SaveAs(dst, fmt)
             del self.s.books[key(old)]

@@ -4,6 +4,7 @@ import csv
 import io
 import os
 import re
+from collections import Counter
 from decimal import Decimal
 from html.parser import HTMLParser
 from typing import Annotated
@@ -13,7 +14,7 @@ from pydantic import BaseModel, Field
 from .engine import norm
 from .grid import TOTAL, box, check_name, column_of, extent, few, grid, hidden_rows, runs, titles
 from .registry import Path_, Sheet, tool
-from .values import TableError, a1, col_name, dec, from_wps, is_id_column, parse_date, parse_number, parse_range, plain, to_serial
+from .values import MAC, TableError, a1, col_name, dec, from_wps, is_id_column, parse_date, parse_number, parse_range, plain, to_serial
 
 class HtmlTable(HTMLParser):
     """取出网页里的表格。跨列、跨行的格子只在左上角有内容，其余留空。"""
@@ -60,9 +61,28 @@ class HtmlTable(HTMLParser):
             self.cell.append(re.sub(r"\s+", " ", data))
 
 
+def separator(text: str) -> str:
+    """看前 30 行用的是什么分隔：每行个数最整齐的那个。只看第一行不行，它可能是「银行流水清单」这样的标题。"""
+    lines = [x for x in re.sub(r'"[^"]*"', "", text[:200000]).splitlines() if x.strip()][:30]
+    best = {}
+    for d in ",\t;|":
+        n, times = Counter(k for x in lines if (k := x.count(d))).most_common(1)[0] if any(d in x for x in lines) else (0, 0)
+        best[d] = (d in lines[0] and lines[0].count(d) == n, times, n) if n else (False, 0, 0)
+    if any(v[1] for v in best.values()):
+        top = max(v[1] for v in best.values())  # 大多数行都整齐的才算，再比第一行、比个数
+        return max((d for d in best if best[d][1] * 2 > top), key=lambda d: (best[d][0], best[d][1], best[d][2]))
+    return ","
+
+
 def decode(raw: bytes) -> tuple[str, str]:
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         return raw.decode("utf-16"), "UTF-16"
+    if b"\0" in raw[:2000]:  # 没写标记的 UTF-16：空字节都在单数位或都在双数位
+        low = raw[1:2000:2].count(0) >= raw[0:2000:2].count(0)
+        try:
+            return raw.decode("utf-16-le" if low else "utf-16-be"), "UTF-16"
+        except UnicodeDecodeError:
+            pass
     for enc in ("utf-8-sig", "gb18030"):
         try:
             return raw.decode(enc), {"utf-8-sig": "UTF-8", "gb18030": "GBK"}[enc]
@@ -87,8 +107,7 @@ def import_csv(ctx, csv_path: Annotated[str, Field(description="CSV、TXT，或�
         raise TableError("这是真正的表格文件，请用 open_book 打开。")
     text, enc = decode(raw)
     html = HtmlTable() if text.lstrip().startswith("<") and re.search(r"<table[\s>]", text, re.I) else None
-    first = re.sub(r'"[^"]*"', "", text.lstrip("\r\n").split("\n", 1)[0])
-    delim = max(",\t;|", key=first.count)
+    delim = separator(text)
     csv.field_size_limit(10**7)
     if html:
         html.feed(text)
@@ -133,6 +152,8 @@ def import_csv(ctx, csv_path: Annotated[str, Field(description="CSV、TXT，或�
         cols.append(out)
 
     p = norm(path)
+    if p.lower().endswith((".xls", ".et")) and (len(grid_) > 65536 or width > 256):
+        raise TableError(f"CSV 有 {len(grid_)} 行、{width} 列，.xls 最多放 65536 行、256 列，多出来的会丢。请换成 .xlsx。")
     is_new = not os.path.exists(p)
     if is_new:
         b = ctx.create(p, sheet)
@@ -141,6 +162,8 @@ def import_csv(ctx, csv_path: Annotated[str, Field(description="CSV、TXT，或�
         b = ctx.book(p)
         ctx.writable(b)
         check_name(b.wb, sheet)
+        if b.mac:
+            cols = [[x - MAC if isinstance(x, float) and k == "日期" else x for x in v] for k, v in zip(kinds, cols)]
         ctx.begin(b)
         ws = b.wb.Worksheets.Add(None, b.wb.Sheets(b.wb.Sheets.Count))
         ws.Name = sheet
@@ -215,6 +238,21 @@ def table(ctx, path, sheet, range_):
     return titles(ws, r1, c1, c2), rows, totals, c1, c2, [h for h in hidden_rows(ws, r1 + 1, r2)]
 
 
+def alike(names, others=None):
+    """只差空格、全半角、大小写的名字：[(甲, 乙)]。对不上多半是因为这个，提醒一声。"""
+    from .view import flat
+    out, seen = [], {}
+    for n in others if others is not None else []:
+        seen.setdefault(flat(n), n)
+    for n in names:
+        k = flat(n)
+        if k in seen and seen[k] != n:
+            out.append(f"「{n}」和「{seen[k]}」")
+        elif others is None:
+            seen.setdefault(k, n)
+    return out
+
+
 def label(v, shown):
     x = from_wps(v, shown)
     return "" if x is None else str(x).strip()
@@ -257,6 +295,8 @@ def summarize(ctx, path: Path_, sheet: Sheet, range: Annotated[str, Field(descri
             out["total_rows_excluded_count"] = len(totals)
     if problems:
         out["not_counted"] = {"note": "这些格子不是数字，没有算进去", "cells": few(problems)}
+    if a := alike(["/".join(k) for k in groups]):
+        out["look_alike"] = {"note": "这些只差空格、全半角或大小写，分成了不同的组，请问用户是不是同一个", "names": few(a)}
     if h := [x for x in hid if x in {r for r, *_ in rows}]:
         out["hidden_rows_counted"] = runs(h)
     return out
@@ -300,6 +340,8 @@ def reconcile(ctx, a: Side, b: Side) -> dict:
     out = {"甲表": {"rows": na, "total": plain(ta)}, "乙表": {"rows": nb, "total": plain(tb)}, "total_diff": plain(ta - tb),
            "same": sum(k in fb and v[0] == fb[k][0] for k, v in fa.items()),
            "different(名称,甲,乙,差)": few(diff, 100), "only_in_甲": show(fa, fb), "only_in_乙": show(fb, fa)}
+    if a := alike(["/".join(k) for k in fa if k not in fb], ["/".join(k) for k in fb if k not in fa]):
+        out["look_alike"] = {"note": "这些两边只差空格、全半角或大小写，所以没对上，请问用户是不是同一个", "names": few(a)}
     if notes:
         out["notes"] = notes
     if problems:

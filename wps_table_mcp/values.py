@@ -11,6 +11,8 @@ ERRORS = {
     -2146826238: "#CALC!",
 }
 EPOCH = datetime(1899, 12, 30)
+MAC = 1462  # 苹果电脑做的表格常用「1904 日期系统」，同一天的序号小 1462
+shift = 0  # 正在处理的那个文件要减多少，打开时设
 MAX_EXACT = 10**15
 ID_TITLE = re.compile(r"[学工编单证账帐卡]号|号码|电话|手机|代码|编码|班级|身份证")
 
@@ -107,7 +109,12 @@ def to_serial(d: datetime) -> float:
     s = delta.days + delta.seconds / 86400
     if s < 61:
         raise TableError(f"日期太早，表格里存不准：{d:%Y-%m-%d}")
-    return s
+    return s - shift
+
+
+def use_dates(mac: bool):
+    global shift
+    shift = MAC if mac else 0
 
 
 def from_wps(raw, shown=None):
@@ -118,6 +125,8 @@ def from_wps(raw, shown=None):
         return ERRORS.get(raw, raw)
     if isinstance(shown, datetime) and raw >= 0:
         d = EPOCH + timedelta(seconds=round(raw * 86400))
+        if raw >= 1 and abs((datetime(shown.year, shown.month, shown.day) - d).days - MAC) <= 1:
+            d += timedelta(days=MAC)
         if raw < 1:
             return f"{d:%H:%M:%S}"
         return f"{d:%Y-%m-%d}" if d.time() == datetime.min.time() else f"{d:%Y-%m-%d %H:%M:%S}"

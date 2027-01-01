@@ -12,7 +12,7 @@ from pydantic import Field
 
 from .engine import norm
 from .grid import (TOTAL, addr, box, check_name, column_of, errors, extent, few, formula_grid, grid, hidden_rows,
-                   crosses, new_errors, no_pivot, pieces, refs, runs, span, stretch, titles)
+                   crosses, moved, new_errors, no_pivot, pieces, refs, runs, span, stretch, titles)
 from .registry import Path_, Rng, Row, Sheet, tool
 from .values import (ERRORS, TableError, a1, col_index, col_name, from_wps, is_id_column, parse_date, parse_number, parse_range, plain, to_cell)
 from .structure import names, tables
@@ -226,7 +226,27 @@ def same_format(ws, t, bo, c):
             stack += [(mid + 1, z), (a, mid)]
 
 
-def put(ctx, b, ws, items: dict, overwrite_formulas: bool, notes: list[str]) -> dict:
+def left_out(b, ws, items, r1) -> list[str]:
+    """接在数据下面直接写新行时，哪些公式、超级表只到上一行为止，没把新行算进去。"""
+    nums = {c for (r, c), x in items.items() if r == r1 and x.kind in ("num", "formula")}
+    if not nums or r1 < 3 or sum(w.UsedRange.CountLarge for w in b.wb.Worksheets) > 300000:  # 太大的表查一遍要很久
+        return []
+    sheet, out = ws.Name, []
+    for w in b.wb.Worksheets:
+        wn = w.Name
+        for r, row in enumerate(formula_grid(w)[1], 1):
+            for c, f in enumerate(row, 1):
+                if f and any(n == sheet and rng and z == r1 - 1 and a < z and any(x <= k <= y for k in nums) and not (wn == sheet and a <= r <= z)
+                             for n, a, x, z, y, rng in refs(f, wn)):
+                    out.append(f"{wn}!{a1(r, c)} {f}")
+    for lo in ws.ListObjects:
+        t = lo.Range
+        if t.Row + t.Rows.Count == r1 and any(t.Column <= k < t.Column + t.Columns.Count for k in nums):
+            out.append(f"超级表 {lo.Name}（{t.Address.replace('$', '')}）")
+    return out
+
+
+def put(ctx, b, ws, items: dict, overwrite_formulas: bool, notes: list[str], tell=True) -> dict:
     """items: {(行,列): Cell}。先全部检查，再写，写完读回来核对。"""
     if not items:
         raise TableError("没有要写的内容")
@@ -307,6 +327,8 @@ def put(ctx, b, ws, items: dict, overwrite_formulas: bool, notes: list[str]) -> 
         out["formula_results"] = dict(list(results.items())[:20])
         if e := [k for k, v in results.items() if isinstance(v, str) and v in ERRORS.values()]:
             out["formula_errors"] = few(e)
+    if tell and all(v in (None, "") for v in old[0]) and (miss := left_out(b, ws, items, r1)):
+        out["not_including_new"] = {"note": "这些只到上一行为止，没把新写的行算进去。要算进去请改它们的范围；下次在末尾加行请用 insert_rows", "cells": few(miss)}
     if replaced:
         out["replaced"] = few(replaced)
     if notes:
@@ -462,6 +484,21 @@ def match_borders(ws, axis, at, count, src, size):
                     y.Weight, y.Color = x.Weight, x.Color
 
 
+def starts_here(wb, sheet, row) -> bool:
+    """合计之类的区域都从这一行才开始算，没有一个算到上一行：上一行是标题（标题里可能有年份这种数字），不是明细。"""
+    found = False
+    for w in wb.Worksheets:
+        wn = w.Name
+        for line in formula_grid(w)[1]:
+            for f in line:
+                for n, a, x, z, y, rng in refs(f, wn) if f else ():
+                    if n == sheet and rng and (a < z or x == y):
+                        if a < row <= z + 1:
+                            return False
+                        found = found or a == row
+    return found
+
+
 def insert(ctx, path, sheet, axis, before, count, like, rows=None):
     b, ws = ctx.sheet(path, sheet, True)
     vals, fr = formula_grid(ws, "FormulaR1C1")
@@ -477,6 +514,12 @@ def insert(ctx, path, sheet, axis, before, count, like, rows=None):
                 f and stretch(f, w.Name, sheet, axis, before, count, True, r if w.Name == sheet else None) != f
                 for w in b.wb.Worksheets for r, row in enumerate(formula_grid(w)[1], 1) for f in row)):
             like = "above"
+        # 插在「小计」后面、下一段第一行明细前面：照小计行的样子不对，照下面那行
+        total = lambda line: any(isinstance(v, str) and TOTAL.search(v) for v in line)  # noqa: E731
+        if like == "above" and axis == "row" and total(vup) and busy(vdown, down) and not total(vdown):
+            like = "below"
+        if like == "above" and axis == "row" and starts_here(b.wb, sheet, before):
+            like = "below"
     if before == 1 and like == "above":
         raise TableError("最前面没有可以照着的行（列），请用 like=below")
     tmpl, other = (up, lines_of(fr, axis, before - 2)) if like == "above" else (down, lines_of(fr, axis, before + 1))
@@ -529,6 +572,7 @@ def insert(ctx, path, sheet, axis, before, count, like, rows=None):
         grow = []
     changed = []
     for k, f in fill.items():
+        f = moved(f, sheet, sheet, axis, before, count, like == "above")  # =B5/SUM(B$3:B$16) 这种写死的区域，也要把新行包进去；老行里的在下面统一扩
         t, z = cell_at(axis, before, k), cell_at(axis, before + count - 1, k)
         rng = box(ws, *t, *z)
         if rng.NumberFormat == "@":
@@ -539,7 +583,7 @@ def insert(ctx, path, sheet, axis, before, count, like, rows=None):
     fixed = [f"超级表 {lo.Name} 包进了新行" for lo in grow]
     for k, f in enumerate(down, 1):
         if f and k <= len(up) and up[k - 1] == f:
-            cell = ws.Range(a1(*cell_at(axis, before + count, k)))
+            cell, f = ws.Range(a1(*cell_at(axis, before + count, k))), moved(f, sheet, sheet, axis, before, count)
             if cell.FormulaR1C1 != f and not cell.HasArray:
                 cell.FormulaR1C1 = f
                 fixed.append(f"{a1(*cell_at(axis, before + count, k))} 接上新行：{cell.Formula}")
@@ -596,7 +640,7 @@ def insert(ctx, path, sheet, axis, before, count, like, rows=None):
     ctx.calc()
     out = {"inserted": line_text(axis, before, count), "format_from": "前一行（列）" if like == "above" else "后一行（列）"}
     if items:
-        out["written"] = put(ctx, b, ws, items, False, notes)
+        out["written"] = put(ctx, b, ws, items, False, notes, False)
     if changed:
         out["formulas_filled"] = few(changed)
     if skipped:
@@ -646,8 +690,8 @@ def delete(ctx, path, sheet, axis, first, last):
     fixed = []
     for k, f in enumerate(down, 1):
         if f and k <= len(up) and up[k - 1] == f:
-            cell = ws.Range(a1(*cell_at(axis, first, k)))
-            if cell.FormulaR1C1 != f and not cell.HasArray:
+            cell, f = ws.Range(a1(*cell_at(axis, first, k))), ws.Range(a1(*cell_at(axis, first - 1, k))).FormulaR1C1  # 删完后前一行的写法，行号已经是新的
+            if "#REF!" not in f and cell.FormulaR1C1 != f and not cell.HasArray:
                 cell.FormulaR1C1 = f
                 fixed.append(f"{a1(*cell_at(axis, first, k))}：{cell.Formula}")
     ctx.calc()
@@ -668,10 +712,10 @@ Like = Annotated[Literal["auto", "above", "below"], Field(description="照哪边
 
 @tool("write")
 def insert_rows(ctx, path: Path_, sheet: Sheet, before: Annotated[int, Field(description="插在第几行前面；要加在合计上面就写合计那一行", ge=1)],
-                count: Annotated[int, Field(ge=1, le=5000)] = 1, like: Like = "auto",
+                count: Annotated[int | None, Field(description="插几行；写了 rows 就不用写", ge=1, le=5000)] = None, like: Like = "auto",
                 rows: Annotated[list[Row] | None, Field(description=f"可选，新行内容，从 A 列起。{VALUE}")] = None) -> dict:
     """插入行：带上格式、横向合并和公式，滚动余额接上，合计公式把新行算进去，并列出改了哪些公式。"""
-    return insert(ctx, path, sheet, "row", before, count, like, rows)
+    return insert(ctx, path, sheet, "row", before, count or len(rows or [0]), like, rows)
 
 
 @tool("write")

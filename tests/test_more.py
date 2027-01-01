@@ -429,8 +429,68 @@ async def mixed():
     ok("工作簿结构保护：都说清楚", all("结构被保护" in x.get("ERR", "") for x in r), r)
 
 
+async def shares():
+    """占比列、小计后面加行、直接接着写、1904 日期、怪 CSV、放不下的 .xls"""
+    rows = [["项目", "金额", "占比", "占比二"], *[[x, v, f"=B{i}/B$6", f"=B{i}/SUM(B$2:B$5)"] for i, (x, v) in enumerate(zip("甲乙丙丁", (10, 20, 30, 40)), 2)], ["合计", "=SUM(B2:B5)"]]
+    for name, tool, args, want in (("中间加行", "insert_rows", dict(before=4, rows=[["新", 100]]), [10, 20, 100, 30, 40]), ("末尾加行", "insert_rows", dict(before=6, rows=[["新", 100]]), [10, 20, 30, 40, 100]),
+                                   ("删行", "delete_rows", dict(first=3, last=3), [10, 30, 40])):
+        p = book(f"占比{name}.xlsx", rows)
+        r = await c(tool, path=p, sheet=S, **args)
+        v = list((await c("read_range", path=p, sheet=S, range="B2:D9"))["rows"].values())[:len(want)]
+        ok(f"占比列：{name}后每行都除以现在的合计", [x[0] for x in v] == want and all(abs(x[1] - x[0] / sum(want)) < 1e-9 and abs(x[2] - x[0] / sum(want)) < 1e-9 for x in v), [v, r])
+
+    p = book("段.xlsx", [["项目", "金额"], ["纸", 10], ["小计", "=SUM(B2:B2)"], ["灯", 30], ["锁", 40], ["小计", "=SUM(B4:B5)"]])
+    r = await c("insert_rows", path=p, sheet=S, before=4, rows=[["新", 5]])
+    f = (await c("read_range", path=p, sheet=S, range="A3:B7", formulas=True))["rows"]
+    ok("小计后面加下一段的第一行：照下面那行，小计包进去", f["7"][1] == "=SUM(B4:B6)" and f["3"][1] == "=SUM(B2:B2)" and "后一行" in r.get("format_from", ""), [r, f])
+
+    for name, head, first in (("第一行金额空着", ["项目", "金额", "累计"], None), ("标题里有年份", ["科目", 2025, 2026], 10)):
+        p = book(f"头{name}.xlsx", [head, ["纸", first, "=SUM(B$2:B2)"], ["灯", 20, "=SUM(B$2:B3)"], ["合计", "=SUM(B2:B3)"]])
+        r = await c("insert_rows", path=p, sheet=S, before=2, rows=[["新", 5]])
+        v = list((await c("read_range", path=p, sheet=S, range="B2:C5"))["rows"].values())
+        t = (first or 0) + 25
+        ok(f"标题下面加行（{name}）：合计、累计都包进去", v[3][0] == t and [x[1] for x in v[:3]] == [5, t - 20, t], [v, r])
+    p = book("倒着累计.xlsx", [["项目", "金额", "剩下"], ["纸", 10, "=SUM(B2:B$3)"], ["灯", 20, "=SUM(B3:B$3)"], ["合计", "=SUM(B2:B3)"]])
+    r = await c("insert_rows", path=p, sheet=S, before=4, rows=[["新", 5]])
+    v = list((await c("read_range", path=p, sheet=S, range="B2:C5"))["rows"].values())
+    ok("从下往上累计的列，末尾加行也对", v[3][0] == 35 and [x[1] for x in v[:3]] == [35, 25, 5], [v, r])
+
+    p = book("接着写.xlsx", more=lambda wb: wb["别的"].__setitem__("B1", f"=SUM('{S}'!C2:C6)"))
+    r = await c("write_range", path=p, sheet=S, start="A7", rows=[["教务处", "3月", 1000, 1]])
+    ok("直接接着写，提醒合计没包进去", "别的!B1" in str(r.get("not_including_new")), r)
+
+    from openpyxl.utils.datetime import CALENDAR_MAC_1904
+    p = book("苹果.xlsx", [["日期", "额"], [datetime(2026, 3, 1), 1], [datetime(2026, 4, 1), 2]], lambda wb: setattr(wb, "epoch", CALENDAR_MAC_1904))
+    kw = dict(path=p, sheet=S)
+    await c("fill_cells", **kw, cells={"A4": {"date": "2026-05-01"}, "B4": 3})
+    v = [x[0] for x in (await c("read_range", **kw, range="A2:A4"))["rows"].values()]
+    r = [await c("filter_range", **kw, range="A1:B4", conditions=[{"column": "日期", "op": ">=", "value": "2026-04-01"}]), await c("highlight", **kw, range="A2:A4", when={"op": ">=", "value": "2026-04-01"}),
+         await c("limit_input", **kw, range="A2:A4", kind="date", op=">=", value="2026-04-01")]
+    ok("苹果电脑的 1904 日期：读、筛、标色、限制都对", v == ["2026-03-01", "2026-04-01", "2026-05-01"] and r[0].get("visible_rows") == 2 and r[1].get("cells") == ["A3", "A4"] and r[2].get("already_wrong") == ["A2 2026-03-01"] and r[2]["limit"] == "日期 >= 2026/4/1", [v, r])
+    f = openpyxl.load_workbook(await save(p))[S]
+    ok("写进文件的日期也对", f["A4"].value == datetime(2026, 5, 1), f["A4"].value)
+
+    for name, raw, want in (("首行是标题的制表符文件", "银行流水清单\n日期\t摘要\t金额\n2026-03-01\t纸\t1,200.50\n2026-03-02\t笔,墨\t30\n".encode(), ["2026-03-02", "笔,墨", 30]),
+                            ("没写标记的 UTF-16", "日期\t摘要\t金额\n2026-03-01\t纸\t1,200.50\n".encode("utf-16-le"), ["2026-03-01", "纸", 1200.5])):
+        (W / f"{name}.csv").write_bytes(raw)
+        r = await c("import_csv", csv_path=W / f"{name}.csv", path=W / f"{name}.xlsx", sheet="导")
+        v = list((await c("read_range", path=W / f"{name}.xlsx", sheet="导", range="A1:F9"))["rows"].values()) if "ERR" not in r else r
+        ok(name, v[-1] == want if isinstance(v, list) else False, [r, v])
+    (W / "长.csv").write_text("i,v\n" + "1,1\n" * 65600, encoding="utf-8")
+    r = await c("import_csv", csv_path=W / "长.csv", path=W / "长.xls", sheet="导")
+    ok("放不下的 CSV 不导进 .xls", "65536" in r.get("ERR", "") and not (W / "长.xls").exists(), r)
+    await c("create_book", path=W / "短.xls", sheet="表")
+    await c("write_range", path=W / "短.xls", sheet="表", start="A65530", rows=[[i] for i in range(20)])
+    r = await c("save_book", path=W / "短.xls")
+    ok(".xls 写超了不让存", "65536" in r.get("ERR", ""), r)
+
+    a, b = book("甲.xlsx", [["姓名", "额"], ["张 三", 100], ["李四", 200]]), book("乙.xlsx", [["姓名", "额"], ["张三", 100], ["李四", 200]])
+    r = await c("reconcile", a=data.Side(path=str(a), sheet=S, range="A1:B3", keys=["姓名"], amount="额"), b=data.Side(path=str(b), sheet=S, range="A1:B3", keys=["姓名"], amount="额"))
+    ok("对账：只差空格的名字提醒", r.get("look_alike", {}).get("names") == ["「张 三」和「张三」"], r)
+
+
 async def main():
-    for t in (limits, looks, charts, pivots, colours, tables, scoped, traps, mixed, stars):
+    for t in (limits, looks, charts, pivots, colours, tables, scoped, traps, mixed, stars, shares):
         if len(sys.argv) > 1 and t.__name__ not in sys.argv[1:]:
             continue
         t0 = time.time()

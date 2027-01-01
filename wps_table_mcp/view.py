@@ -2,7 +2,7 @@
 
 import re
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated, Any, Literal
 
 from pydantic import Field
@@ -10,7 +10,8 @@ from pydantic import Field
 from .grid import (TOTAL, addr, box, column_of, errors, extent, few, formula_grid, grid, hidden_rows, new_errors, runs, span,
                    crosses, no_pivot, pieces, titles)
 from .registry import Path_, Rng, Sheet, tool
-from .values import TableError, a1, dec, from_wps, parse_date, parse_number, parse_range, to_serial
+from . import values as unit
+from .values import EPOCH, TableError, a1, dec, from_wps, parse_date, parse_number, parse_range, to_serial
 
 _range = range  # 工具参数里也叫 range，留一个原来的
 
@@ -451,13 +452,22 @@ def clock(x):
 
 def describe(v) -> str:
     """把一条填写限制说成人话。"""
+    def say(x):
+        x = str(x).lstrip("=")
+        try:
+            n = float(x)
+        except ValueError:
+            return x
+        if v.Type == 4:
+            return f"{EPOCH + timedelta(days=n + unit.shift):%Y-%m-%d}"
+        return str(clock(n)) if v.Type == 5 else x
     name = {n: t for n, t in LIMITS.values()}.get(v.Type, "其他")
     if v.Type == 7:
         return f"公式 {v.Formula1}"
     op = {n: t for t, n in LIMIT_OPS.items()}.get(v.Operator, "")
     if op in ("between", "not_between"):
-        return f"{name}{'' if op == 'between' else '不'}在 {str(v.Formula1).lstrip('=')} ~ {str(v.Formula2).lstrip('=')} 之间"
-    return f"{name} {op} {str(v.Formula1).lstrip('=')}"
+        return f"{name}{'' if op == 'between' else '不'}在 {say(v.Formula1)} ~ {say(v.Formula2)} 之间"
+    return f"{name} {op} {say(v.Formula1)}"
 
 
 def dropdowns(ws) -> tuple[dict[str, str], dict[str, str]]:

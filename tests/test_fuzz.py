@@ -231,6 +231,195 @@ async def random_ops():
     ok("随机连续改表，内容、合计、跨表引用都对", not bad, bad[:3])
 
 
+async def sections():
+    """分部门小计的表：随机加删改，每步核对小计、总计、别的表里的汇总、名称、图表、下拉、标色的范围"""
+    from openpyxl.chart import BarChart, Reference
+    from openpyxl.formatting.rule import CellIsRule
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.workbook.defined_name import DefinedName
+    from openpyxl.worksheet.datavalidation import DataValidation
+    rnd = random.Random(SEED + 400)
+    bad = []
+    for k in range(3):
+        top = rnd.random() < .3  # 有的表小计写在明细上面
+        secs = [[[f"{s}{i}", rnd.randint(1, 999) / 4] for i in range(rnd.randint(2, 6))] for s in "甲乙丙"]
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "分"
+        ws.append(["2026 年支出明细"])
+        ws.append(["项目", "金额", "占比"])
+        o, r, subs = wb.create_sheet("汇"), 3, []
+        for s, body in zip("甲乙丙", secs):
+            a = r + top
+            z = a + len(body) - 1
+            sub = r if top else z + 1
+            for i, x in enumerate(body):
+                ws.cell(a + i, 1, x[0])
+                ws.cell(a + i, 2, x[1])
+                ws.cell(a + i, 3, f"=B{a + i}/SUM(B${a}:B${z})" if k % 2 else f"=B{a + i}/B${sub}")
+            ws.cell(sub, 1, "小计").font = Font(bold=True)
+            ws.cell(sub, 2, f"=SUM(B{a}:B{z})")
+            o.append([s, f"=SUM(分!B{a}:B{z})", f'=SUMIF(分!$A${a}:$A${z},"{s}*",分!$B${a}:$B${z})', f"=COUNT({s}额)"])
+            wb.defined_names[f"{s}额"] = DefinedName(f"{s}额", attr_text=f"分!$B${a}:$B${z}")
+            ch = BarChart()
+            ch.add_data(Reference(ws, min_col=2, min_row=a, max_row=z))
+            ch.set_categories(Reference(ws, min_col=1, min_row=a, max_row=z))
+            ws.add_chart(ch, f"H{2 + 16 * len(subs)}")
+            dv = DataValidation(type="decimal", operator="greaterThan", formula1="0")
+            dv.add(f"B{a}:B{z}")
+            ws.add_data_validation(dv)
+            ws.conditional_formatting.add(f"B{a}:B{z}", CellIsRule(operator="greaterThan", formula=["200"], fill=PatternFill("solid", bgColor="FFC7CE")))
+            subs.append(sub)
+            r = max(z, sub) + 1
+        ws.cell(r, 1, "总计")
+        ws.cell(r, 2, "=" + "+".join(f"B{x}" for x in subs))
+        p = W / f"段{k}.xlsx"
+        wb.save(p)
+        kw, log = dict(path=p, sheet="分"), []
+        for _ in range(8):
+            s = rnd.randrange(3)
+            at = 3 + sum(len(x) + 1 for x in secs[:s]) + top
+            n = len(secs[s])
+            op = rnd.choice(["ins", "ins", "ins", "del", "fill", "hide"])
+            if op == "ins":
+                i, m = rnd.choice([0, n, rnd.randint(0, n)]), rnd.randint(1, 3)
+                new = [[f"{'甲乙丙'[s]}新{len(log)}{j}", rnd.randint(1, 999) / 4] for j in range(m)]
+                # 小计在上面时，这一段末尾后面就是下一段的小计，照上面那行
+                res = await c("insert_rows", **kw, before=at + i, rows=new, **({"like": "above"} if top and i == n else {}))
+                secs[s][i:i] = new
+                log.append((op, s, i, m))
+            elif op == "del" and n > 2:
+                i = rnd.randrange(n)
+                z = min(i + rnd.randint(0, 1), i + n - 3 + 1, n - 1)
+                if z - i + 1 >= n - 1:
+                    continue
+                res = await c("delete_rows", **kw, first=at + i, last=at + z)
+                del secs[s][i:z + 1]
+                log.append((op, s, i, z))
+            elif op == "fill":
+                i, v = rnd.randrange(n), rnd.randint(1, 999) / 4
+                res = await c("fill_cells", **kw, cells={f"B{at + i}": v})
+                secs[s][i][1] = v
+                log.append((op, s, i))
+            else:
+                continue
+            if "ERR" in res or "new_errors" in res:
+                bad.append((k, top, log[-3:], res))
+                break
+            got = (await c("read_range", **kw, range="A3:C80"))["rows"]
+            got = {int(a): x for a, x in got.items()}
+            want, r = {}, 3
+            for body in secs:
+                t = sum(x[1] for x in body)
+                det = [[x[0], x[1], x[1] / t] for x in body]
+                for x in ([["小计", t]] + det if top else det + [["小计", t]]):
+                    want[r] = x
+                    r += 1
+            want[r] = ["总计", sum(x[1] for b in secs for x in b)]
+            near = lambda x, y: len(x) == len(y) and all(a == b or isinstance(a, (int, float)) and isinstance(b, (int, float)) and abs(a - b) < 1e-9 for a, b in zip(x, y))  # noqa: E731
+            off = [(i, got.get(i), want.get(i)) for i in sorted(set(got) | set(want)) if not near(got.get(i, []), want.get(i, []))]
+            sums = list((await c("read_range", path=p, sheet="汇", range="A1:D3"))["rows"].values())
+            exp = [[s, sum(x[1] for x in b), sum(x[1] for x in b), len(b)] for s, b in zip("甲乙丙", secs)]
+            if off or not all(near(x, y) for x, y in zip(sums, exp)):
+                bad.append((k, "小计在上" if top else "小计在下", log[-3:], off[:3], sums, exp, res))
+                break
+
+            def scope(x):
+                ws = x.book(str(p)).wb.Worksheets("分")
+                return [ws.ChartObjects(i).Chart.SeriesCollection(1).Formula for i in (1, 2, 3)]
+            a, miss = 3, []
+            f = await engine.run(scope)
+            info = await c("inspect_sheet", **kw)
+            marks = ",".join(",".join(info.get("input_limits", [])).split()) + " " + " ".join(info.get("highlights", []))
+            for b, x in zip(secs, f):
+                lo = a + top
+                hi = lo + len(b) - 1
+                if f"$B${lo}:$B${hi}" not in x:
+                    miss.append(("图", x, lo, hi))
+                a += len(b) + 1
+            if miss:
+                bad.append((k, top, log[-3:], miss, marks))
+                break
+        await c("close_book", path=p, discard=True)
+    ok("分段小计随机加删，小计、总计、汇总、名称、图表都对", not bad, bad[:2])
+
+
+async def monthly():
+    """月份横着排的表：随机插列、删列、加行、删行，核对横向合计、占比、竖向合计、别的表里的引用"""
+    rnd = random.Random(SEED + 500)
+    bad = []
+    L = col_name
+    for k in range(3):
+        m, n = rnd.randint(3, 6), rnd.randint(3, 7)
+        nums = [[rnd.randint(1, 999) for _ in range(m)] for _ in range(n)]
+        names = [f"项{i}" for i in range(n)]
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "月"
+        ws.append(["项目"] + [f"{i + 1}月" for i in range(m)] + ["合计", "占比", "累计占比"])
+        t, e = L(m + 2), L(m + 1)
+        for i, x in enumerate(nums, 2):
+            ws.append([names[i - 2]] + x + [f"=SUM(B{i}:{e}{i})", f"={t}{i}/${t}${n + 2}", f"=SUM(${t}$2:{t}{i})/${t}${n + 2}"])
+        ws.append(["合计"] + [f"=SUM({L(c)}2:{L(c)}{n + 1})" for c in range(2, m + 3)])
+        wb.create_sheet("引").append([f"=SUM(月!B2:{e}{n + 1})", f"=月!{t}{n + 2}", f"=SUM(月!C2:C{n + 1})", f"=SUM(月!B3:{e}3)"])
+        p = W / f"月{k}.xlsx"
+        wb.save(p)
+        kw, log, second, third = dict(path=p, sheet="月"), [], 1, 1
+        for _ in range(9):
+            op = rnd.choice(["col", "col", "delcol", "row", "row", "delrow"])
+            m, n = len(nums[0]), len(nums)
+            if op == "col":
+                at = rnd.choice([m, rnd.randint(1, m)])  # 插在第几个月后面
+                r = await c("insert_columns", **kw, before=L(at + 2))
+                new = [rnd.randint(1, 99) for _ in nums]
+                r2 = await c("write_range", **kw, start=f"{L(at + 2)}1", rows=[["新月"]] + [[v] for v in new])
+                r = r if "ERR" in r else {**r, **{x: y for x, y in r2.items() if x in ("ERR", "mismatch")}}
+                for x, v in zip(nums, new):
+                    x.insert(at, v)
+                second += at <= second
+            elif op == "delcol" and m > 3:
+                at = rnd.choice([i for i in range(1, m - 1) if i != second] or [0])
+                if not at:
+                    continue
+                r = await c("delete_columns", **kw, first=L(at + 2), last=L(at + 2))
+                for x in nums:
+                    x.pop(at)
+                second -= at < second
+            elif op == "row":
+                at = rnd.choice([n, rnd.randint(1, n)])
+                new = [rnd.randint(1, 99) for _ in range(m)]
+                names.insert(at, f"新{len(log)}")
+                r = await c("insert_rows", **kw, before=at + 2, rows=[[names[at]] + new])
+                nums.insert(at, new)
+                third += at <= third
+            elif op == "delrow" and n > 3:
+                at = rnd.choice([i for i in range(1, n - 1) if i != third] or [0])
+                if not at:
+                    continue
+                r = await c("delete_rows", **kw, first=at + 2, last=at + 2)
+                nums.pop(at)
+                names.pop(at)
+                third -= at < third
+            else:
+                continue
+            log.append((op, at))
+            m, n, all_ = len(nums[0]), len(nums), sum(map(sum, nums))
+            want, run = [], 0
+            for x, y in zip(names, nums):
+                run += sum(y)
+                want.append([x, *y, sum(y), sum(y) / all_, run / all_])
+            want.append(["合计", *(sum(y[i] for y in nums) for i in range(m)), all_])
+            want.append([all_, all_, sum(y[second] for y in nums), sum(nums[third])])
+            got = list((await c("read_range", **kw, range=f"A2:{L(m + 4)}{n + 2}"))["rows"].values()) + list((await c("read_range", path=p, sheet="引", range="A1:D1"))["rows"].values())
+            near = lambda x, y: len(x) == len(y) and all(a == b or isinstance(a, (int, float)) and isinstance(b, (int, float)) and abs(a - b) < 1e-9 for a, b in zip(x, y))  # noqa: E731
+            if "ERR" in r or "new_errors" in r or len(got) != len(want) or not all(near(x, y) for x, y in zip(got, want)):
+                f = await c("read_range", **kw, range=f"A2:{L(m + 4)}{n + 2}", formulas=True)
+                bad.append((k, log[-3:], [(x, y) for x, y in zip(got, want) if not near(x, y)][:3], r, list(f.get("rows", {}).values())[:3], (await c("read_range", path=p, sheet="引", range="A1:D1", formulas=True))["rows"]))
+                break
+        await c("close_book", path=p, discard=True)
+    ok("月份横排的表随机插删行列，合计、占比、累计、引用都对", not bad, bad[:2])
+
+
 async def rows_of(p, n, w):
     r = await c("read_range", path=p, sheet="表", range=f"A2:{col_name(w)}{n + 1}", max_cells=20000)
     return [(r["rows"].get(str(i)) or []) + [None] * w for i in range(2, n + 2)], w
@@ -363,7 +552,7 @@ async def stuck():
 
 async def main():
     names = [a for a in sys.argv[1:] if not a.isdigit()]
-    for t in (odd_csv, odd_write, random_ops, random_query, many_files, stuck):
+    for t in (odd_csv, odd_write, random_ops, sections, monthly, random_query, many_files, stuck):
         if names and t.__name__ not in names:
             continue
         t0 = time.time()
