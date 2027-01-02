@@ -120,6 +120,33 @@ def rewrite(ws, t, le, new):
             set_like(cell, f, cell)
 
 
+def spills(ws, r1, c1, r2, c2) -> list[tuple[str, tuple[int, int, int, int]]]:
+    """这块里有哪些公式自动铺开，各铺到哪：(公式所在格, 区域)。一格一格问太慢，对半分着找。"""
+    out, stack = [], [(r1, c1, r2, c2)]
+    while stack:
+        t, le, bo, ri = stack.pop()
+        if getattr(box(ws, t, le, bo, ri), "HasSpill", False) is False:
+            continue
+        cell = ws.Range(a1(t, le))
+        if cell.HasSpill:
+            home = cell.SpillParent
+            x = home.SpillingToRange
+            k = (x.Row, x.Column, x.Row + x.Rows.Count - 1, x.Column + x.Columns.Count - 1)
+            if (found := (a1(home.Row, home.Column), k)) not in out:
+                out.append(found)
+            if k[2] < bo:
+                stack.append((k[2] + 1, le, bo, ri))
+            if k[3] < ri:
+                stack.append((t, k[3] + 1, min(k[2], bo), ri))
+        elif bo - t >= ri - le:
+            mid = (t + bo) // 2
+            stack += [(mid + 1, le, bo, ri), (t, le, mid, ri)]
+        else:
+            mid = (le + ri) // 2
+            stack += [(t, mid + 1, bo, ri), (t, le, bo, mid)]
+    return out
+
+
 def _find_merged(ws, r1, c1, r2, c2, limit):
     """叫 WPS 按格式查找合并单元格，每处只问一次。藏起来的行列它会跳过，有藏起来的就返回 None，换老办法。"""
     rng = box(ws, r1, c1, r2, c2)
@@ -128,17 +155,17 @@ def _find_merged(ws, r1, c1, r2, c2, limit):
     look = ws.Application.FindFormat
     look.Clear()
     look.MergeCells = True
-    at, out = ws.Range(a1(r1, c1)), []
+    at, first, out = ws.Range(a1(r1, c1)), None, {}
     try:
         while len(out) < limit and (at := rng.Find("", at, -4163, 2, 1, 1, False, False, True)):
-            m = at.MergeArea
-            k = (m.Row, m.Column, m.Row + m.Rows.Count - 1, m.Column + m.Columns.Count - 1)
-            if k in out[:1]:
+            if (here := (at.Row, at.Column)) == first:  # 绕回第一处，找完了
                 break
-            out.append(k)
+            first = first or here
+            m = at.MergeArea
+            out[m.Row, m.Column, m.Row + m.Rows.Count - 1, m.Column + m.Columns.Count - 1] = None
     finally:
         look.Clear()
-    return out
+    return list(out)
 
 
 def span(ws, r1, c1, r2, c2, attr, limit=500, budget=10**9) -> list[tuple[int, int, int, int]] | None:
@@ -301,6 +328,24 @@ def _sheet_of(m, own):
     if not m["sheet"]:
         return own
     return m["sheet"][:-1].strip("'").replace("''", "'")
+
+
+_SHEET = re.compile(r"""(?P<str>"(?:[^"]|"")*")|(?P<name>'(?:[^']|'')+'|[^\s!'"(),+\-*/&=<>^;{}%]+)!""")
+
+
+def uses_sheet(formula: str, sheet: str, order: list[str]) -> bool:
+    """公式有没有用到这张表：单格、整行整列、名称，还有 表1:表3!A1 这种跨好几张表的都算；双引号里的文字不算。order 是工作表的先后。"""
+    for m in _SHEET.finditer(formula):
+        if m["str"]:
+            continue
+        ends = m["name"].strip("'").replace("''", "'").split(":")
+        if sheet in ends:
+            return True
+        if len(ends) == 2 and set(ends) <= set(order) and sheet in order:
+            a, b = sorted(map(order.index, ends))
+            if a < order.index(sheet) < b:
+                return True
+    return False
 
 
 def refs(formula: str, own: str):

@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from .engine import norm
 from .grid import TOTAL, box, check_name, column_of, extent, few, grid, hidden_rows, runs, titles
 from .registry import Path_, Sheet, tool
-from .values import MAC, TableError, a1, col_name, dec, from_wps, is_id_column, parse_date, parse_number, parse_range, plain, to_serial
+from .values import MAC, TableError, a1, col_name, dec, from_wps, is_id_column, parse_date, parse_number, parse_range, plain, serial
 
 class HtmlTable(HTMLParser):
     """取出网页里的表格。跨列、跨行的格子只在左上角有内容，其余留空。"""
@@ -147,7 +147,7 @@ def import_csv(ctx, csv_path: Annotated[str, Field(description="CSV、TXT，或�
             if bad:
                 odd[col_name(c)] = few(bad, 10)
         elif all(parse_date(x) for x in full):
-            kind, out = "日期", [to_serial(parse_date(x)) if x else None for x in col]
+            kind, out = "日期", [serial(parse_date(x)) if x else None for x in col]  # 这时目标文件还没打开，是 1904 的下面再减
         kinds.append(kind)
         cols.append(out)
 

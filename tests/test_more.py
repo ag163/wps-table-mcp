@@ -688,6 +688,11 @@ async def arrays():
     await c("open_book", path=q)
     r = await c("fill_cells", **kw, cells={"F3": "x"})
     ok("自动铺出来的格子不让写", "F2 的公式自动铺出来" in r.get("ERR", ""), r)
+    t0 = time.time()
+    r = await c("write_range", **kw, start="E100", rows=[[1, 2, 3, 4]] * 1000)
+    r2 = await c("write_range", **kw, start="E3", rows=[[1, None, 2, 3]] * 1000, overwrite_formulas=True)
+    ok("旁边有自动铺开的公式，大片写入也不慢", r.get("written") == 4000 and r2.get("written") == 3000 and time.time() - t0 < 6, [time.time() - t0, r, r2])
+    await c("undo", path=q, steps=2)
 
     async def col(a):
         return [x[0] for x in (await c("read_range", **kw, range=a))["rows"].values()]
@@ -771,6 +776,12 @@ async def odd():
         m.row_dimensions[30].hidden = True
         n = wb.copy_worksheet(m)
         n.title = "合并2"
+        n.row_dimensions[30].hidden = False  # 没有隐藏行的走另一条查法
+        v = wb.create_sheet("合并3")
+        for a in ("A1:A2", "C1:C4", "D3:F3", "B6:D7", "E8:E12", "A9:B9"):
+            v[a.split(":")[0]] = 1
+            v.merge_cells(a)
+        v["H14"] = 1
     p = book("怪.xlsx", more=more)
     o = await c("open_book", path=p)
     note = {s["name"]: s.get("note", s.get("size")) for s in o["sheets"]}
@@ -785,10 +796,37 @@ async def odd():
     t0 = time.time()
     got = [len((await c("read_range", path=p, sheet=n, range="A1:AN35"))["merged"]) for n in ("合并", "合并2")]
     ok("合并特别多也找得全、不慢", got[0] == got[1] and time.time() - t0 < 30, [got, time.time() - t0])
+    got = (await c("read_range", path=p, sheet="合并3", range="A1:H14")).get("merged")
+    ok("竖着、成块的合并格也不漏", sorted(got) == ["A1:A2", "A9:B9", "B6:D7", "C1:C4", "D3:F3", "E8:E12"], got)
+
+
+async def crossed():
+    """几个文件轮着处理：1904 日期不串；删表时认得准谁在引用它"""
+    from openpyxl.utils.datetime import CALENDAR_MAC_1904
+    rows = [["日期", "额"], [datetime(2026, 3, 1), 1], [datetime(2026, 4, 1), 2]]
+    mac = lambda wb: setattr(wb, "epoch", CALENDAR_MAC_1904)  # noqa: E731
+    m, m2, n = book("苹1.xlsx", rows, mac), book("苹2.xlsx", rows, mac), book("普.xlsx", rows)
+    (W / "日.csv").write_text("日期,额\n2026-03-01,1\n2026-04-01 08:30,2\n", encoding="utf-8")
+    for i, (say, before, to) in enumerate((("1904 之后导入普通表", m, n), ("1904 之后新建", m, W / "导新.xlsx"), ("普通之后导入 1904", n, m2), ("1904 之后导入 1904", m, m2))):
+        await c("inspect_sheet", path=before, sheet=S)
+        r = await c("import_csv", csv_path=W / "日.csv", path=to, sheet=f"导{i}")
+        got = [x[0] for x in (await c("read_range", path=to, sheet=f"导{i}", range="A2:A3"))["rows"].values()]
+        ok(f"{say}，日期不变", got == ["2026-03-01", "2026-04-01 08:30:00"], [r, got])
+
+    for i, (sheet, f, hit) in enumerate((("表1", "=总表1!A1", False), ("表1", '="见表1!"&总表1!A1', False), ("表1", "=表1!A1", True), ("表1", "=SUM(表1!A:A)", True), ("表1", "=SUM(表1!1:1)", True),
+                                         ("表1", "=SUM(总表1!A1,表1!$A$1)", True), ("中", "=SUM(表1:总表1!A1)", True), ("总表1", "=SUM(表1:总表1!A1)", True), ("用", "=1", False), ("it's 1", "='it''s 1'!A1", True), ("总 表", "='总 表'!A1*2", True))):
+        def more(wb, f=f):
+            for name in ("表1", "中", "总表1", "it's 1", "总 表", "用", "算"):
+                wb.create_sheet(name)["A1"] = 5
+            wb["算"]["A1"] = f
+        p = book(f"删{i}.xlsx", more=more)
+        r = await c("delete_sheet", path=p, sheet=sheet)
+        ok(f"删「{sheet}」，公式 {f}：{'拦下' if hit else '放行'}", ("算!A1" in r.get("ERR", "")) == hit and ("deleted" in r) != hit, r)
+        await c("close_book", path=p, discard=True)
 
 
 async def main():
-    for t in (limits, looks, charts, pivots, colours, tables, scoped, traps, mixed, stars, shares, layouts, undoing, arrays, mirrors, odd):
+    for t in (limits, looks, charts, pivots, colours, tables, scoped, traps, mixed, stars, shares, layouts, undoing, arrays, mirrors, odd, crossed):
         if len(sys.argv) > 1 and t.__name__ not in sys.argv[1:]:
             continue
         t0 = time.time()

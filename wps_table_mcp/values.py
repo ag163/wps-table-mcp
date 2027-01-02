@@ -104,12 +104,18 @@ def parse_date(text: str) -> datetime | None:
         return None
 
 
-def to_serial(d: datetime) -> float:
+def serial(d: datetime) -> float:
+    """普通（1900）日期系统的序号，不管手上正开着哪个文件。"""
     delta = d - EPOCH
     s = delta.days + delta.seconds / 86400
     if s < 61:
         raise TableError(f"日期太早，表格里存不准：{d:%Y-%m-%d}")
-    return s - shift
+    return s
+
+
+def to_serial(d: datetime) -> float:
+    """写进正在处理的那个文件用的序号。"""
+    return serial(d) - shift
 
 
 def use_dates(mac: bool):

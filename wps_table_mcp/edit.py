@@ -12,13 +12,13 @@ from pydantic import Field
 
 from .engine import norm
 from .grid import (TOTAL, addr, box, check_name, column_of, errors, extent, few, formula_grid, grid, hidden_rows,
-                   crosses, follows_other, keep_others, moved, new_errors, no_pivot, pieces, refs, rewrite, runs, set_formula, set_like, span, stretch, titles)
+                   crosses, follows_other, keep_others, moved, new_errors, no_pivot, pieces, refs, rewrite, runs, set_formula, set_like, span, spills, stretch, titles, uses_sheet)
 from .registry import Path_, Rng, Row, Sheet, tool
 from .values import (ERRORS, TableError, a1, col_index, col_name, from_wps, is_id_column, parse_date, parse_number, parse_range, plain, to_cell)
 from .layout import parts
 from .structure import names, tables
 from .view import dropdowns
-from .visual import objects, pivots
+from .visual import objects, pivots, source_text
 
 _range = range  # 工具参数里也叫 range，留一个原来的
 ABOVE = re.compile(r"(?<![!\w\]])R(?:\[-?\d+\]|\d+)?C(?:\[-?\d+\]|\d+)?:R\[-\d+\]C")  # 汇总上面各行的公式
@@ -279,11 +279,9 @@ def put(ctx, b, ws, items: dict, overwrite_formulas: bool, notes: list[str], tel
             bad = [a1(r, c) for r, c in items if t <= r <= bo and le <= c <= ri and (r, c) != (t, le)]
             if bad:
                 raise TableError(f"{'、'.join(bad)} 在合并单元格 {addr((t, le, bo, ri))} 里，内容要写到左上角 {a1(t, le)}。")
-    if getattr(area, "HasSpill", False) is not False:
-        for r, c in items:
-            x = ws.Range(a1(r, c))
-            if x.HasSpill and (p := x.SpillParent.Address.replace("$", "")) != a1(r, c):
-                raise TableError(f"{a1(r, c)} 里的内容是 {p} 的公式自动铺出来的，写进去会让它变成 #SPILL!，没有写。要改请改 {p} 的公式。")
+    for p, (t, le, bo, ri) in spills(ws, r1, c1, r2, c2):
+        if bad := [a1(r, c) for r, c in items if t <= r <= bo and le <= c <= ri and a1(r, c) != p]:
+            raise TableError(f"{'、'.join(few(bad, 10))} 里的内容是 {p} 的公式自动铺出来的，写进去会让它变成 #SPILL!，没有写。要改请改 {p} 的公式。")
     was = grid(area, "Value")
     replaced = [f"{a1(r, c)} 原来是 {from_wps(old[r - r1][c - c1], was[r - r1][c - c1])}" for r, c in items if old[r - r1][c - c1] not in (None, "")]
     if h := set(hidden_rows(ws, r1, r2)) & {r for r, _ in items}:
@@ -935,12 +933,12 @@ def delete_sheet(ctx, path: Path_, sheet: Sheet,
     ctx.structure(b)
     if b.wb.Sheets.Count == 1:
         raise TableError("只剩这一张工作表，不能删")
-    used = []
+    used, order = [], [w.Name for w in b.wb.Worksheets]
     for w in b.wb.Worksheets:
         if w.Name != sheet:
             _, fs = formula_grid(w)
             used += [f"{w.Name}!{a1(r, c)}" for r, row in enumerate(fs, 1) for c, f in enumerate(row, 1)
-                     if f and (f"{sheet}!" in f or f"{sheet}'!" in f)]
+                     if f and uses_sheet(f, sheet, order)]
     if used and not force:
         raise TableError(f"还有公式在引用「{sheet}」：{'、'.join(few(used, 10))}。删掉后它们会变成 #REF!，确定要删请用 force=true。")
     also = leans_on(b.wb, sheet)
@@ -964,7 +962,7 @@ def leans_on(wb, sheet) -> list[str]:
     for w in wb.Worksheets:
         if w.Name == sheet:
             continue
-        out += [f"{w.Name} 的透视表 {p.Name}" for p in pivots(w) if uses(p.SourceData)]
+        out += [f"{w.Name} 的透视表 {p.Name}" for p in pivots(w) if uses(source_text(p))]
         out += [f"{w.Name} 的图表 {co.Name}" for co in w.ChartObjects() if any(uses(co.Chart.SeriesCollection(i).Formula) for i in _range(1, co.Chart.SeriesCollection().Count + 1))]
         out += [f"{w.Name}!{where} 的下拉或填写限制" for rules in dropdowns(w) for rule, where in rules.items() if uses(rule)]
     return out
