@@ -37,6 +37,11 @@ class Book:
     slow: bool = False  # 表太大，存一次要很久，不再留存档
     loose: tuple | None = None  # 退回以后，WPS 里开着的是存档；这里记着原文件当时的大小和时间
 
+    @property
+    def macros(self) -> bool:
+        """.xlsx 里放不了宏，可 WPS 对个别 .xlsx 也会说有。"""
+        return bool(self.wb.HasVBProject) and not self.path.lower().endswith(".xlsx")
+
 
 @dataclass
 class Step:
@@ -70,15 +75,22 @@ def sweep():
     import pywintypes
     import win32api
     import win32con
+    import win32event
+    import win32process
     for p in Path(tempfile.gettempdir()).glob(f"{KEEP}*-*"):
         pid = p.name[len(KEEP):].split("-")[0]
         if not pid.isdigit() or int(pid) == os.getpid():
             continue
         try:
-            win32api.CloseHandle(win32api.OpenProcess(win32con.PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid)))
+            h = win32api.OpenProcess(win32con.PROCESS_QUERY_LIMITED_INFORMATION | win32con.SYNCHRONIZE, False, int(pid))
         except pywintypes.error as e:
-            if e.winerror == 87:  # 没有这个进程了
-                shutil.rmtree(p, ignore_errors=True)
+            gone = e.winerror == 87  # 没有这个进程了
+        else:
+            # 已经结束、只是启动它的程序还没放手；或者编号被后来的别的程序用了
+            gone = win32event.WaitForSingleObject(h, 0) == 0 or win32process.GetProcessTimes(h)["CreationTime"].timestamp() > p.stat().st_ctime + 2
+            win32api.CloseHandle(h)
+        if gone:
+            shutil.rmtree(p, ignore_errors=True)
 
 
 def norm(path: str) -> str:
@@ -227,7 +239,6 @@ class Ctx:
 
     def temp(self, b: Book) -> str:
         if not self.s.folder:
-            sweep()
             self.s.folder = tempfile.mkdtemp(prefix=f"{KEEP}{os.getpid()}-")
         self.s.count += 1
         d = os.path.join(self.s.folder, str(self.s.count))
@@ -391,6 +402,7 @@ class Ctx:
             app.DisplayAlerts = False
             app.AutomationSecurity = 3  # 不运行宏
             s.app = app
+            sweep()
         return s.app
 
     def book(self, path: str, read_only: bool = False) -> Book:
@@ -435,6 +447,8 @@ class Ctx:
         b = self.book(path)
         names = [w.Name for w in b.wb.Worksheets]
         if sheet not in names:
+            if sheet in [w.Name for w in b.wb.Sheets]:
+                raise TableError(f"「{sheet}」是图表页或老式宏表，不是工作表，看不了也改不了。")
             raise TableError(f"没有叫「{sheet}」的工作表。这个文件里有：{'、'.join(names)}")
         ws = b.wb.Worksheets(sheet)
         if write:
@@ -515,7 +529,7 @@ class Ctx:
                 raise TableError(f"文件已存在，不覆盖：{dst}。请换个文件名。")
             if not os.path.isdir(os.path.dirname(dst)):
                 raise TableError(f"文件夹不存在：{os.path.dirname(dst)}")
-            if ext == ".xlsx" and b.wb.HasVBProject:
+            if ext == ".xlsx" and b.macros:
                 raise TableError("这个文件带宏，存成 .xlsx 会丢掉宏，请存成 .xlsm。")
             self.fits_xls(b, dst)
             old = b.path

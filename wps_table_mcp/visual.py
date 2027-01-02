@@ -9,7 +9,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Field
 
 from .engine import norm
-from .grid import TOTAL, addr, box, check_name, column_of, extent, few, formula_grid, grid, hidden_rows, refs, runs, titles, whole_only
+from .grid import TOTAL, addr, box, check_name, column_of, extent, few, formula_grid, grid, hidden_rows, pivot_range, refs, runs, titles, whole_only
 from .registry import Path_, Rng, Sheet, tool
 from .values import TableError, a1, col_name, dec, from_wps, parse_date, parse_range, plain, to_serial
 from .view import flat
@@ -452,7 +452,7 @@ class Plan:
         tmp = self.b.wb.Worksheets.Add(None, self.b.wb.Sheets(self.b.wb.Sheets.Count))
         try:
             pt, _ = self.build(tmp.Name, 1, 1, "量大小_临时", "General")
-            t = pt.TableRange2
+            t = pivot_range(pt)
             h, w = t.Row + t.Rows.Count - 1, t.Column + t.Columns.Count - 1
         finally:
             tmp.Delete()
@@ -468,7 +468,7 @@ class Plan:
 
 def pivot_done(pt, plan, check, sheet):
     near = getattr(plan, "near", None)
-    return ({"look_alike": "这些只差空格或全半角，透视表当成不同的组：" + "；".join(few(("、".join(f"「{y}」" for y in sorted(x)) for x in near), 5))} if near else {}) | {"sheet": sheet, "pivot": pt.Name, "range": pt.TableRange2.Address.replace("$", ""), "source": f"{plan.sheet}!{addr(plan.area)}", "check": check,
+    return ({"look_alike": "这些只差空格或全半角，透视表当成不同的组：" + "；".join(few(("、".join(f"「{y}」" for y in sorted(x)) for x in near), 5))} if near else {}) | {"sheet": sheet, "pivot": pt.Name, "range": pivot_range(pt).Address.replace("$", ""), "source": f"{plan.sheet}!{addr(plan.area)}", "check": check,
             "preview": [[from_wps(v) for v in line] for line in grid(pt.TableRange1)[:15]],
             "note": "原数据改了，透视表不会自己变，要用 refresh_pivots 刷新", "unsaved": True}
 
@@ -538,7 +538,7 @@ def create_pivot(ctx, path: Path_, sheet: Sheet, range: Annotated[str, Field(des
             except BaseException:
                 for p in pivots(there):
                     if p.Name == name:
-                        p.TableRange2.Clear()
+                        pivot_range(p).Clear()
                 raise
             widen(pt)
     finally:
@@ -591,7 +591,7 @@ def pivot_charts(b, name):
 
 
 def area_of(pt):
-    t = pt.TableRange2
+    t = pivot_range(pt)
     return t.Row, t.Column, t.Row + t.Rows.Count - 1, t.Column + t.Columns.Count - 1
 
 
@@ -629,7 +629,7 @@ def change_pivot(ctx, path: Path_, sheet: Sheet, pivot: Annotated[str, Field(des
         plan.fits(sheet, old[0], old[1], old)
         style = pt.TableStyle2
         style = getattr(style, "Name", style)
-        pt.TableRange2.Clear()
+        pivot_range(pt).Clear()
         try:
             pt, check = plan.build(sheet, old[0], old[1], pivot, nf)
         except TableError as e:
@@ -657,7 +657,7 @@ def delete_pivot(ctx, path: Path_, sheet: Sheet, pivot: Annotated[str, Field(des
         raise TableError(f"还在用「{pivot}」：{'、'.join(few(used, 10))}。删了它们就取不到数了，确定要删请用 force=true。")
     whole_only(ws, area[0], area[2], "透视表")
     ctx.begin(b)
-    pt.TableRange2.Clear()
+    pivot_range(pt).Clear()
     ctx.calc()
     if pivot in [p.Name for p in pivots(ws)]:
         raise TableError("没有删掉。")
@@ -668,9 +668,18 @@ def pivots(ws):
     return [ws.PivotTables(i) for i in _range(1, ws.PivotTables().Count + 1)]
 
 
+def source_text(pt) -> str:
+    """数据来源已经丢了的透视表，一问来源 WPS 就报错。"""
+    import pywintypes
+    try:
+        return str(pt.SourceData).lstrip("=")
+    except pywintypes.com_error:
+        return "读不出来（来源可能已经不在了）"
+
+
 def pivot_source(pt):
     """(表名, 行1, 列1, 行2, 列2)；不是本文件里的普通区域时返回 None。"""
-    m = re.fullmatch(r"=?(?:'((?:[^']|'')+)'|([^'!\[\]]+))!R(\d+)C(\d+):R(\d+)C(\d+)", str(pt.SourceData))
+    m = re.fullmatch(r"=?(?:'((?:[^']|'')+)'|([^'!\[\]]+))!R(\d+)C(\d+):R(\d+)C(\d+)", source_text(pt))
     return (((m[1] or m[2]).replace("''", "'"), *map(int, m.groups()[2:])) if m else None)
 
 
@@ -692,7 +701,7 @@ def refresh_pivots(ctx, path: Path_) -> dict:
         for pt in pivots(w):
             if not done:
                 ctx.begin(b)
-            info = {"sheet": w.Name, "source": str(pt.SourceData).lstrip("=")}
+            info = {"sheet": w.Name, "source": source_text(pt)}
             src = pivot_source(pt)
             if src and src[0] in sheets:
                 name, r1, c1, r2, c2 = src
@@ -933,7 +942,7 @@ def objects(ws) -> dict:
     if c := charts(ws):
         out["charts"] = c
     if p := pivots(ws):
-        out["pivots"] = [{"name": x.Name, "range": x.TableRange2.Address.replace("$", ""), "source": str(x.SourceData).lstrip("=")} for x in p]
+        out["pivots"] = [{"name": x.Name, "range": pivot_range(x).Address.replace("$", ""), "source": source_text(x)} for x in p]
     if h := highlights(ws):
         out["highlights"] = h
     return out

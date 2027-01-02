@@ -11,7 +11,7 @@ from typing import Annotated
 from pydantic import Field
 
 from .engine import norm
-from .grid import TOTAL, addr, box, errors, extent, few, formula_grid, grid, new_errors, runs, span
+from .grid import TOTAL, addr, box, errors, extent, few, formula_grid, grid, new_errors, rewrite, runs, span
 from .registry import Path_, Sheet, tool
 from .values import TableError, a1, col_name, from_wps, parse_range
 
@@ -159,7 +159,7 @@ def change_table(ctx, path: Path_, sheet: Sheet, table: Annotated[str, Field(des
                 for j, (old, new) in enumerate(zip(x, y), 1):
                     if old != new:
                         v = before[wn][0][i - 1][j - 1]
-                        w.Range(a1(i, j)).Formula = old if before[wn][1][i - 1][j - 1] else "'" + v if isinstance(v, str) else v
+                        rewrite(w, i, j, ((old if before[wn][1][i - 1][j - 1] else "'" + v if isinstance(v, str) else v,),))
                         restored.append(f"{wn}!{a1(i, j)} {old}")
         ctx.calc()
         same = all(formula_grid(w)[1] == before[w.Name][1] for w in b.wb.Worksheets)

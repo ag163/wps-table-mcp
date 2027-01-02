@@ -12,7 +12,7 @@ from pydantic import Field
 
 from .engine import norm
 from .grid import (TOTAL, addr, box, check_name, column_of, errors, extent, few, formula_grid, grid, hidden_rows,
-                   crosses, moved, new_errors, no_pivot, pieces, refs, runs, span, stretch, titles)
+                   crosses, follows_other, keep_others, moved, new_errors, no_pivot, pieces, refs, rewrite, runs, set_formula, set_like, span, stretch, titles)
 from .registry import Path_, Rng, Row, Sheet, tool
 from .values import (ERRORS, TableError, a1, col_index, col_name, from_wps, is_id_column, parse_date, parse_number, parse_range, plain, to_cell)
 from .layout import parts
@@ -40,12 +40,12 @@ def links(wb) -> list[str]:
 
 def overview(b) -> dict:
     out = {"path": b.path, "read_only": b.read_only, "sheets": []}
+    normal = {w.Name for w in b.wb.Worksheets}
     for ws in b.wb.Sheets:
-        try:
-            r, c = extent(ws)
-        except AttributeError:
-            out["sheets"].append({"name": ws.Name, "note": "图表页，不是工作表"})
+        if ws.Name not in normal:
+            out["sheets"].append({"name": ws.Name, "note": "图表页或老式宏表，不是工作表，看不了也改不了"})
             continue
+        r, c = extent(ws)
         s = {"name": ws.Name, "size": f"{r}行×{c}列"}
         if ws.Visible != -1:
             s["hidden"] = True
@@ -56,7 +56,7 @@ def overview(b) -> dict:
         out["external_links"] = found
     if n := names(b.wb):
         out["names"] = n
-    if b.wb.HasVBProject:
+    if b.macros:
         out["macros"] = "带宏，本服务不会运行它"
     if e := errors(b.wb):
         out["formula_errors"] = {k: few(v) for k, v in e.items()}
@@ -129,7 +129,7 @@ def inspect_sheet(ctx, path: Path_, sheet: Sheet,
     if ws.AutoFilterMode:
         out["filter"] = ws.AutoFilter.Range.Address.replace("$", "") + ("（正在筛选）" if ws.FilterMode else "")
     if ws.ProtectContents:
-        out["protected"] = True
+        out["protected"] = True if box(ws, 1, 1, last_r, last_c).FormulaHidden is False else "保护时把公式藏起来了，有的格子其实是公式，这里只看得到结果"
     drops, limits = dropdowns(ws)
     if drops:
         out["dropdowns"] = drops
@@ -279,6 +279,11 @@ def put(ctx, b, ws, items: dict, overwrite_formulas: bool, notes: list[str], tel
             bad = [a1(r, c) for r, c in items if t <= r <= bo and le <= c <= ri and (r, c) != (t, le)]
             if bad:
                 raise TableError(f"{'、'.join(bad)} 在合并单元格 {addr((t, le, bo, ri))} 里，内容要写到左上角 {a1(t, le)}。")
+    if getattr(area, "HasSpill", False) is not False:
+        for r, c in items:
+            x = ws.Range(a1(r, c))
+            if x.HasSpill and (p := x.SpillParent.Address.replace("$", "")) != a1(r, c):
+                raise TableError(f"{a1(r, c)} 里的内容是 {p} 的公式自动铺出来的，写进去会让它变成 #SPILL!，没有写。要改请改 {p} 的公式。")
     was = grid(area, "Value")
     replaced = [f"{a1(r, c)} 原来是 {from_wps(old[r - r1][c - c1], was[r - r1][c - c1])}" for r, c in items if old[r - r1][c - c1] not in (None, "")]
     if h := set(hidden_rows(ws, r1, r2)) & {r for r, _ in items}:
@@ -300,7 +305,7 @@ def put(ctx, b, ws, items: dict, overwrite_formulas: bool, notes: list[str], tel
                     cell.NumberFormat = "General"
         data = tuple(tuple(items[r, c].native() for c in range(le, ri + 1)) for r in range(t, bo + 1))
         # 用 Formula 写而不用 Value2：后者会让 WPS 自作主张把同一张表里的超级表撑大，还会弄丢公式
-        box(ws, t, le, bo, ri).Formula = data if len(data) > 1 or len(data[0]) > 1 else data[0][0]
+        set_formula(box(ws, t, le, bo, ri), data if len(data) > 1 or len(data[0]) > 1 else data[0][0])
         for c in range(le, ri + 1):
             dates = [r for r in range(t, bo + 1) if items[r, c].kind == "date"]
             nf = box(ws, t, c, bo, c).NumberFormat if dates else None
@@ -512,6 +517,7 @@ def starts_here(wb, sheet, row) -> bool:
 
 
 def insert(ctx, path, sheet, axis, before, count, like, rows=None):
+    from pywintypes import com_error
     b, ws = ctx.sheet(path, sheet, True)
     vals, fr = formula_grid(ws, "FormulaR1C1")
     up, down = lines_of(fr, axis, before - 1), lines_of(fr, axis, before)
@@ -536,11 +542,15 @@ def insert(ctx, path, sheet, axis, before, count, like, rows=None):
         raise TableError("最前面没有可以照着的行（列），请用 like=below")
     tmpl, other = (up, lines_of(fr, axis, before - 2)) if like == "above" else (down, lines_of(fr, axis, before + 1))
     across = down if like == "above" else up
-    fill, skipped = {}, []
+    fill, skipped, mirror = {}, [], []
     for k, f in enumerate(tmpl, 1):
         if not f:
             continue
         same = any(k <= len(x) and x[k - 1] == f for x in (other, across))
+        # 每行去别的表取对应那一行的，插在中间时新行没有对应的行，照抄会把下一行的数取两遍
+        if k <= len(down) and down[k - 1] == f and follows_other(f, sheet, axis):
+            mirror.append(k)
+            continue
         # 每行一个的公式总会用到本行的格子；=SUM(支出表[金额])、=SUM(钱) 这种只写一处的汇总不往新行填
         if same or (axis == "row" and not ABOVE.search(f) and OWN_ROW.search(re.sub(r'"[^"]*"', "", f))):
             fill[k] = f
@@ -563,8 +573,14 @@ def insert(ctx, path, sheet, axis, before, count, like, rows=None):
     merges = [m for m in (span(ws, near, 1, near, limit, "merge") if axis == "row" else []) if m[0] == m[2]]
 
     ctx.begin(b)
+    u, most = ws.UsedRange, ws.Rows.Count if axis == "row" else ws.Columns.Count
+    if (u.Row + u.Rows.Count if axis == "row" else u.Column + u.Columns.Count) - 1 > most - count:
+        tail = whole(ws, axis, most - count + 1, count)  # 颜色、边框一直刷到了表底，WPS 就不让插；最后几行没内容的话，把它们的格式清掉腾地方
+        if not ctx.app.WorksheetFunction.CountA(tail):
+            tail.Clear()
     shift(ws, axis, before, before + count - 1, lambda x: x.Insert(-4121 if axis == "row" else -4161, 0 if like == "above" else 1))
-    src = whole(ws, axis, before - 1 if like == "above" else before + count, 1)
+    near = before - 1 if like == "above" else before + count
+    src = whole(ws, axis, near, 1)
     new = whole(ws, axis, before, count)
     if axis == "row":
         new.RowHeight = src.RowHeight
@@ -575,7 +591,7 @@ def insert(ctx, path, sheet, axis, before, count, like, rows=None):
         new.ColumnWidth = src.ColumnWidth
     if new.EntireRow.Hidden is not False and axis == "row":
         new.EntireRow.Hidden = False
-    match_borders(ws, axis, before, count, before - 1 if like == "above" else before + count, len(tmpl))
+    match_borders(ws, axis, before, count, near, len(tmpl))
     if any("[" in f and re.search(r"\[@|#This Row", f, re.I) for f in fill.values()):  # 本行写法只在超级表里认，要先把新行包进去
         grow = [lo for lo in ws.ListObjects if like == "above" and lo.Range.Row + lo.Range.Rows.Count == before and not lo.ShowTotals]
         for lo in grow:
@@ -586,18 +602,22 @@ def insert(ctx, path, sheet, axis, before, count, like, rows=None):
     for k, f in fill.items():
         f = moved(f, sheet, sheet, axis, before, count, like == "above")  # =B5/SUM(B$3:B$16) 这种写死的区域，也要把新行包进去；老行里的在下面统一扩
         t, z = cell_at(axis, before, k), cell_at(axis, before + count - 1, k)
-        rng = box(ws, *t, *z)
+        rng, model = box(ws, *t, *z), ws.Range(a1(*cell_at(axis, near, k)))
+        if getattr(model, "HasSpill", False) and (model.SpillingToRange.Rows if axis == "row" else model.SpillingToRange.Columns).Count > 1:
+            skipped.append(a1(*cell_at(axis, near, k)))  # 一个公式自动铺满好几行的，再抄一份会互相顶住
+            continue
         if rng.NumberFormat == "@":
             rng.NumberFormat = "General"
-        rng.FormulaR1C1 = f
+        set_like(rng, f, model, "FormulaR1C1")
         changed.append(f"{addr((*t, *z))} 填入公式 {ws.Range(a1(*t)).Formula}")
     # 插入位置后面那一行，如果原来和前一行是同一个套路（如滚动余额），让它接上新行
     fixed = [f"超级表 {lo.Name} 包进了新行" for lo in grow]
     for k, f in enumerate(down, 1):
         if f and k <= len(up) and up[k - 1] == f:
-            cell, f = ws.Range(a1(*cell_at(axis, before + count, k))), moved(f, sheet, sheet, axis, before, count)
+            cell = ws.Range(a1(*cell_at(axis, before + count, k)))
+            f = keep_others(moved(f, sheet, sheet, axis, before, count), sheet, axis, -count)
             if cell.FormulaR1C1 != f and not cell.HasArray:
-                cell.FormulaR1C1 = f
+                set_like(cell, f, cell, "FormulaR1C1")
                 fixed.append(f"{a1(*cell_at(axis, before + count, k))} 接上新行：{cell.Formula}")
     # 停在插入位置旁边的合计区域，把新行包进去
     at_end, manual, early = like == "above", [], []
@@ -621,12 +641,12 @@ def insert(ctx, path, sheet, axis, before, count, like, rows=None):
             part = box(w, t, le, bo, ri)
             cells = [(r, c) for r in _range(t, bo + 1) for c in _range(le, ri + 1)]
             if not locked and part.HasArray is False:
-                part.Formula = tuple(tuple(todo[r, c][1] for c in _range(le, ri + 1)) for r in _range(t, bo + 1)) if len(cells) > 1 else todo[t, le][1]
+                rewrite(w, t, le, tuple(tuple(todo[r, c][1] for c in _range(le, ri + 1)) for r in _range(t, bo + 1)))
                 done = cells
             else:
                 done = [x for x in cells if not locked and not w.Range(a1(*x)).HasArray]
                 for x in done:
-                    w.Range(a1(*x)).Formula = todo[x][1]
+                    rewrite(w, *x, ((todo[x][1],),))
             fixed += [f"{wn}!{a1(*x)}：{todo[x][0]} → {todo[x][1]}" for x in done]
             manual += [f"{wn}!{a1(*x)} {todo[x][0]}" for x in sorted(set(cells) - set(done))]
         for co in w.ChartObjects():  # 图表的数据范围也跟着扩
@@ -634,7 +654,11 @@ def insert(ctx, path, sheet, axis, before, count, like, rows=None):
                 s = co.Chart.SeriesCollection(i)
                 f = s.Formula
                 if (g := stretch(f, wn, sheet, axis, before, count, at_end)) != f:
-                    s.Formula = g
+                    try:
+                        s.Formula = g
+                    except com_error:  # 有的图表 WPS 不让改数据范围
+                        manual.append(f"{wn} 的图表 {co.Name} {f}")
+                        continue
                     if (say := f"{wn} 的图表 {co.Name} 包进了新行（列）") not in fixed:
                         fixed.append(say)
     if not fixed:  # 插在第一行明细前面又照着标题行时，合计从下一行才开始算
@@ -657,10 +681,14 @@ def insert(ctx, path, sheet, axis, before, count, like, rows=None):
         out["formulas_filled"] = few(changed)
     if skipped:
         out["formulas_not_filled"] = f"{'、'.join(few(skipped))} 的公式像是汇总，没有往新行（列）填，需要的话请自己写"
+    if mirror:
+        out["needs_source"] = f"{'、'.join(few(a1(*cell_at(axis, before, k)) for k in mirror))} 没有填公式：这几列是一行对一行去别的表取数的，新行在那边没有对应的行。请先把内容加到来源表，或自己写这几格"
     if fixed:
         out["formulas_adjusted"] = few(fixed, 8)
     if manual:
         out["not_including_new"] = few(manual)
+    if closed := [w.Name for w in b.wb.Worksheets if w.ProtectContents and w.UsedRange.FormulaHidden is not False]:
+        out["cannot_check"] = f"{'、'.join(few(closed, 10))} 保护时把公式藏起来了，里面的合计有没有把新行算进去，看不到，请用户自己核对"
     if e := new_errors(before_err, errors(b.wb)):
         out["new_errors"] = e
     out["unsaved"] = True
@@ -702,9 +730,10 @@ def delete(ctx, path, sheet, axis, first, last):
     fixed = []
     for k, f in enumerate(down, 1):
         if f and k <= len(up) and up[k - 1] == f:
-            cell, f = ws.Range(a1(*cell_at(axis, first, k))), ws.Range(a1(*cell_at(axis, first - 1, k))).FormulaR1C1  # 删完后前一行的写法，行号已经是新的
+            cell = ws.Range(a1(*cell_at(axis, first, k)))
+            f = keep_others(ws.Range(a1(*cell_at(axis, first - 1, k))).FormulaR1C1, sheet, axis, last - first + 1)  # 删完后前一行的写法，行号已经是新的
             if "#REF!" not in f and cell.FormulaR1C1 != f and not cell.HasArray:
-                cell.FormulaR1C1 = f
+                set_like(cell, f, cell, "FormulaR1C1")
                 fixed.append(f"{a1(*cell_at(axis, first, k))}：{cell.Formula}")
     ctx.calc()
     out = {"deleted": line_text(axis, first, last - first + 1), "with_content": len(gone), "deleted_content": dict(list(gone.items())[:20])}

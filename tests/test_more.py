@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -619,6 +621,10 @@ async def undoing():
     ok("表太大不留存档时，说清楚不能退，不乱退", "没有留存档" in r.get("ERR", ""), r)
 
     import pywintypes
+    import win32api
+    import win32event
+    import win32file
+    from wps_table_mcp.engine import sweep
     p = book("半途.xlsx", rows)
     kw = dict(path=p, sheet=S)
     await c("fill_cells", **kw, cells={"C2": 5})
@@ -640,17 +646,149 @@ async def undoing():
     folder = Path(engine.session.folder)
     dead = folder.parent / "wps-table-mcp-存档-99999999-x"
     dead.mkdir(exist_ok=True)
+    child = subprocess.Popen([sys.executable, "-c", "import os, time; print(os.getpid(), flush=True); time.sleep(60)"], stdout=subprocess.PIPE, text=True)
+    pid = int(child.stdout.readline())
+    held = folder.parent / f"wps-table-mcp-存档-{pid}-x"  # 进程被强行结束了，启动它的程序还拿着不放
+    held.mkdir()
+    sweep()
+    live = held.exists()
+    h = win32api.OpenProcess(1 | 0x100000, False, pid)
+    win32api.TerminateProcess(h, 1)
+    win32event.WaitForSingleObject(h, 5000)
+    other = folder.parent / f"wps-table-mcp-存档-{os.getppid()}-x"  # 编号被别的程序用了：文件夹比那个程序还早
+    other.mkdir()
+    os_time = datetime(2020, 1, 1).timestamp()
+    sf = win32file.CreateFile(str(other), 0x40000000, 7, None, 3, 0x02000000, None)
+    win32file.SetFileTime(sf, pywintypes.Time(os_time), None, None)
+    sf.Close()
     n = len(list(folder.iterdir()))
     await c("close_book", path=p, discard=True)
-    from wps_table_mcp.engine import sweep
     sweep()
+    win32api.CloseHandle(h)
+    child.wait(5)
+    ok("强行结束后的存档会清，还在跑的不碰，编号被别的程序用了也清", live and not held.exists() and not other.exists(), [live, held, other])
     ok("关掉就删存档；上次没删干净的也清掉，正在用的不碰", len(list(folder.iterdir())) < n and not dead.exists() and folder.exists(), [n, folder])
     engine.shutdown()
     ok("退出后不留存档", not folder.exists(), folder)
 
 
+async def arrays():
+    """整块一起算的公式、自动铺开的公式、条件区"""
+    def more(wb):
+        x = wb.create_sheet("条件")
+        for r in [["部门", "金额"], ["教务处", None], [None, None], ["=DSUM('支 出'!A1:D6,\"金额\",A1:B2)", None]]:
+            x.append(r)
+    p = book("数组.xlsx", [[*r, "最小", "去重"] if i == 0 else r for i, r in enumerate(ROWS)], more)
+    kw = dict(path=p, sheet=S)
+    r = await c("fill_cells", **kw, cells={f"E{i}": {"formula": f"=MIN(IF(C{i}:D{i}>0,C{i}:D{i}))"} for i in range(2, 7)} | {"H1": {"formula": "=SUM(C2:C6*D2:D6)"}, "F2": {"formula": "=UNIQUE(A2:A6)"}})
+    ok("整块一起算的公式算得对", r.get("formula_results") == {"E2": 3, "E3": 4, "E4": 5, "E5": 6, "E6": 2, "H1": 1200.5 * 3 + 3200 + 1500 + 300 + 198, "F2": "教务处"}, r)
+    q = await save(p)
+    await c("close_book", path=p, discard=True)
+    kw["path"] = q
+    await c("open_book", path=q)
+    r = await c("fill_cells", **kw, cells={"F3": "x"})
+    ok("自动铺出来的格子不让写", "F2 的公式自动铺出来" in r.get("ERR", ""), r)
+
+    async def col(a):
+        return [x[0] for x in (await c("read_range", **kw, range=a))["rows"].values()]
+    r = await c("insert_rows", **kw, before=4, rows=[["新处", "1月", 7, 9]])
+    ok("插行后整列还是对的，新行也算了", await col("E2:E7") == [3, 4, 7, 5, 6, 2] and "new_errors" not in r, [r, await col("E2:E7")])
+    ok("自动铺开的公式没有重复抄", await col("F2:F7") == ["教务处", "总务处", "新处", "德育处"] and "F3" not in str(r.get("formulas_filled")), [r, await col("F2:F7")])
+    await c("fill_cells", **kw, cells={"E5": {"formula": "=C5+1"}}, overwrite_formulas=True)
+    ok("改其中一格，别的格子不跟着变", await col("E2:E7") == [3, 4, 7, 301, 6, 2], await col("E2:E7"))
+    await c("delete_rows", **kw, first=3, last=3)
+    ok("删行后还是对的", await col("E2:E6") == [3, 7, 301, 6, 2], await col("E2:E6"))
+    await c("clear_range", **kw, range="F1:F2", clear_formulas=True)
+    await c("clear_range", **kw, range="H1:H1", clear_formulas=True)
+    r = await c("sort_range", **kw, range="A1:E6", keys=[{"column": "金额"}])
+    ok("排序后还是对的", await col("E2:E6") == [7, 6, 2, 301, 3], [r, await col("E2:E6")])
+    r = await c("insert_rows", path=q, sheet="条件", before=3)
+    ok("DSUM 的条件区不跟着扩", (await c("read_range", path=q, sheet="条件", range="A5:A5"))["rows"]["5"] == [1500.5], r)
+
+
+async def mirrors():
+    """一行对一行去别的表取数的"""
+    def more(wb):
+        x = wb.create_sheet("汇")
+        x.append(["部门", "金额", "累计"])
+        for i in range(2, 7):
+            x.append([f"='{S}'!A{i}", f"='{S}'!C{i}", f"='{S}'!D{i}+B{i}"])
+        x.append(["合计", "=SUM(B2:B6)", None])
+        y = wb.create_sheet("滚")
+        y.append(["金额", "余额"])
+        for i in range(2, 7):
+            y.append([None, f"=N(B{i - 1})+'{S}'!C{i}"])
+    p = book("取数.xlsx", more=more)
+
+    async def rows(sheet, a):
+        return list((await c("read_range", path=p, sheet=sheet, range=a))["rows"].values())
+    was = await rows("汇", "A2:C6")
+    r = await c("insert_rows", path=p, sheet="汇", before=4)
+    now = await rows("汇", "A2:C7")
+    ok("插在中间：老行取数不变，新行不照抄，合计没多算", now == was and await rows("汇", "A4:C4") == [] and "A4、B4、C4" in r.get("needs_source", "") and (await rows("汇", "B8:B8")) == [[2449.5]], [r, now])
+    await c("undo", path=p)
+    r = await c("delete_rows", path=p, sheet="汇", first=3, last=3)
+    ok("删中间一行：别的行取数不变", await rows("汇", "A2:C5") == was[:1] + was[2:], [r, await rows("汇", "A2:C5")])
+    await c("undo", path=p)
+    await c("fill_cells", path=p, sheet=S, cells={"A7": "新处", "C7": 11, "D7": 1})
+    r = await c("insert_rows", path=p, sheet="汇", before=7)
+    ok("加在最后：接着取下一行", await rows("汇", "A7:C8") == [["新处", 11, 12], ["合计", 2460.5]], [r, await rows("汇", "A7:C8")])
+    was = (await c("read_range", path=p, sheet="滚", range="B2:B6"))["rows"]
+    r = await c("delete_rows", path=p, sheet="滚", first=3, last=4)
+    got = (await c("read_range", path=p, sheet="滚", range="B2:B4", formulas=True))["rows"]
+    ok("又滚动又取数的，删中间两行：余额接上，取数还对着自己那行", f"'{S}'!C5" in str(got["3"]) and "B2" in str(got["3"]) and "new_errors" not in r, [r, was, got])
+    await c("undo", path=p)
+    r = await c("insert_rows", path=p, sheet="滚", before=4)
+    f = (await c("read_range", path=p, sheet="滚", range="B5:B5", formulas=True))["rows"]
+    ok("又滚动又取数的：只把滚动那半接上，取数那半不动", f"'{S}'!C4" in str(f) and "B4" in str(f), [r, f])
+
+
+async def odd():
+    """保护并藏起公式的、图表页、格式刷到底的、合并特别多的"""
+    from openpyxl.styles import PatternFill, Protection
+
+    def more(wb):
+        x = wb.create_sheet("藏")
+        x.append(["金额", "两倍"])
+        for i in range(2, 30):
+            x.append([i, f"=A{i}*2"])
+            x.cell(i, 2).protection = Protection(hidden=True)
+        x.protection.sheet = True
+        y = wb.create_chartsheet("图页")
+        ch = openpyxl.chart.BarChart()
+        ch.add_data(openpyxl.chart.Reference(wb[S], min_col=3, min_row=1, max_row=6), titles_from_data=True)
+        y.add_chart(ch)
+        z = wb.create_sheet("到底")
+        for r in ROWS:
+            z.append(r)
+        for i in range(1, 5):
+            z.cell(1048576, i).fill = PatternFill("solid", fgColor="FFFF00")
+        m = wb.create_sheet("合并")
+        for i in range(1, 36):
+            for j in range(1, 40, 3):
+                m.cell(i, j, i * j)
+                m.merge_cells(start_row=i, end_row=i, start_column=j, end_column=j + 1)
+        m.row_dimensions[30].hidden = True
+        n = wb.copy_worksheet(m)
+        n.title = "合并2"
+    p = book("怪.xlsx", more=more)
+    o = await c("open_book", path=p)
+    note = {s["name"]: s.get("note", s.get("size")) for s in o["sheets"]}
+    ok("图表页有说明，刷到底的按有内容的算", "图表页" in note["图页"] and note["到底"] == "6行×4列", note)
+    ok("图表页说得清为什么不能用", "图表页" in (await c("inspect_sheet", path=p, sheet="图页")).get("ERR", ""))
+    r = await c("inspect_sheet", path=p, sheet="藏")
+    ok("藏起公式的保护表也能体检", r.get("header_row") == 1 and "藏起来" in str(r.get("protected")) and r["columns"]["B"].get("数字") == 28, r)
+    r = await c("insert_rows", path=p, sheet=S, before=3)
+    ok("别的表藏着公式，不妨碍这张表插行，并说明那张表查不了", "ERR" not in r and "藏" in r.get("cannot_check", ""), r)
+    r = await c("insert_rows", path=p, sheet="到底", before=7, rows=[["新", "3月", 1, 1]])
+    ok("格式刷到底的表能加行", "ERR" not in r, r)
+    t0 = time.time()
+    got = [len((await c("read_range", path=p, sheet=n, range="A1:AN35"))["merged"]) for n in ("合并", "合并2")]
+    ok("合并特别多也找得全、不慢", got[0] == got[1] and time.time() - t0 < 30, [got, time.time() - t0])
+
+
 async def main():
-    for t in (limits, looks, charts, pivots, colours, tables, scoped, traps, mixed, stars, shares, layouts, undoing):
+    for t in (limits, looks, charts, pivots, colours, tables, scoped, traps, mixed, stars, shares, layouts, undoing, arrays, mirrors, odd):
         if len(sys.argv) > 1 and t.__name__ not in sys.argv[1:]:
             continue
         t0 = time.time()

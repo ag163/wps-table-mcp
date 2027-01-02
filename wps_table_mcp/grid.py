@@ -19,14 +19,39 @@ def box(ws, r1, c1, r2, c2):
     return ws.Range(f"{a1(r1, c1)}:{a1(r2, c2)}")
 
 
+def _open_formulas(rng, attr) -> list[list]:
+    """保护的表把部分公式藏起来时，整块的 Formula 读不出来：对半拆开读，读不出来的填它的结果。藏得太零碎就不再细拆，不然要好几分钟。"""
+    ws, top, left = rng.Worksheet, rng.Row, rng.Column
+    out = grid(rng)
+    stack, tries = [(0, 0, len(out) - 1, len(out[0]) - 1)], 60
+    while stack and (tries := tries - 1):
+        t, le, bo, ri = stack.pop(0)
+        part = box(ws, top + t, left + le, top + bo, left + ri)
+        hidden = part.FormulaHidden
+        if hidden is False:
+            for i, row in enumerate(grid(part, attr), t):
+                out[i][le:ri + 1] = row
+        elif hidden is None:
+            if ri > le:  # 多半是整列整列藏的，先按列拆
+                mid = (le + ri) // 2
+                stack += [(t, le, bo, mid), (t, mid + 1, bo, ri)]
+            elif bo > t:
+                mid = (t + bo) // 2
+                stack += [(t, le, mid, ri), (mid + 1, le, bo, ri)]
+    return out
+
+
 def grid(rng, attr="Value2") -> list[list]:
     try:
         v = getattr(rng, attr)
     except com_error:
+        ws = rng.Worksheet
+        if attr.startswith("Formula") and ws.ProtectContents and rng.FormulaHidden is not False:
+            return _open_formulas(rng, attr)
         if attr != "Value":
             raise
         # 日期或货币格式的格子里放了超出范围的数，整块的 Value 都读不出来：对半拆开，只有那一格改读 Value2
-        ws, r, c, n, m = rng.Worksheet, rng.Row, rng.Column, rng.Rows.Count, rng.Columns.Count
+        r, c, n, m = rng.Row, rng.Column, rng.Rows.Count, rng.Columns.Count
         if n > 1:
             mid = r + n // 2
             return grid(box(ws, r, c, mid - 1, c + m - 1), attr) + grid(box(ws, mid, c, r + n - 1, c + m - 1), attr)
@@ -39,7 +64,17 @@ def grid(rng, attr="Value2") -> list[list]:
 
 def extent(ws) -> tuple[int, int]:
     u = ws.UsedRange
-    return u.Row + u.Rows.Count - 1, u.Column + u.Columns.Count - 1
+    r, c = u.Row + u.Rows.Count - 1, u.Column + u.Columns.Count - 1
+    if r * c > 2000000:  # 格式一直刷到了表底，真有内容的没那么多：找最后一个有内容的格子
+        last = [ws.Cells.Find("*", ws.Range("A1"), -4123, 2, by, 2) for by in (1, 2)]
+        if all(last):
+            r2, c2 = last[0].Row, last[1].Column
+            count = ws.Application.WorksheetFunction.CountA
+            if not (r2 < r and count(ws.Range(f"{r2 + 1}:{r}")) or c2 < c and count(ws.Range(f"{col_name(c2 + 1)}:{col_name(c)}"))):
+                r, c = r2, c2
+        if r * c > 8000000:
+            raise TableError(f"「{ws.Name}」有内容的区域是 {r} 行 × {c} 列，共 {r * c // 10000} 万格，太大了，处理不了。")
+    return r, c
 
 
 def formula_grid(ws, attr="Formula"):
@@ -54,29 +89,93 @@ def formula_grid(ws, attr="Formula"):
     return vals, fs
 
 
+def set_formula(rng, new, legacy=False, attr="Formula"):
+    """写公式（单个，或一块的二维元组）。用 Formula2：老的 Formula 写 =MIN(IF(B2:N2>0,B2:N2)) 这种整块一起算的公式会算错，
+    写其中一格还会把同一列别的格子一起改掉。legacy 表示原来就是老式的「只取本行那一格」的公式，照老办法写才算得一样。"""
+    try:
+        setattr(rng, attr if legacy else attr.replace("Formula", "Formula2"), new)
+    except AttributeError:  # 老版本没有 Formula2
+        setattr(rng, attr, new)
+
+
+def set_like(rng, new, model, attr="Formula"):
+    """照 model 那一格原来的算法写公式；model 原来不往旁边铺开的，写出来也不能铺开。"""
+    spill = getattr(model, "HasSpill", False)
+    set_formula(rng, new, not model.HasArray and getattr(model, "Formula2", model.Formula) != model.Formula, attr)
+    if not spill and getattr(rng, "HasSpill", False) is not False:
+        set_formula(rng, new, True, attr)
+
+
+def rewrite(ws, t, le, new):
+    """改一块已有的公式，原来怎么算的还怎么算。new 是二维元组。"""
+    rng = box(ws, t, le, t + len(new) - 1, le + len(new[0]) - 1)
+    if len(new) * len(new[0]) > 1 and getattr(rng, "HasSpill", False) is False and grid(rng, "Formula") == grid(rng, "Formula2" if hasattr(rng, "Formula2") else "Formula"):
+        set_formula(rng, new)
+        if getattr(rng, "HasSpill", False) is not False:
+            set_formula(rng, new, True)
+        return
+    for i, row in enumerate(new):
+        for j, f in enumerate(row):
+            cell = ws.Range(a1(t + i, le + j))
+            set_like(cell, f, cell)
+
+
+def _find_merged(ws, r1, c1, r2, c2, limit):
+    """叫 WPS 按格式查找合并单元格，每处只问一次。藏起来的行列它会跳过，有藏起来的就返回 None，换老办法。"""
+    rng = box(ws, r1, c1, r2, c2)
+    if rng.EntireRow.Hidden is not False or rng.EntireColumn.Hidden is not False:
+        return None
+    look = ws.Application.FindFormat
+    look.Clear()
+    look.MergeCells = True
+    at, out = ws.Range(a1(r1, c1)), []
+    try:
+        while len(out) < limit and (at := rng.Find("", at, -4163, 2, 1, 1, False, False, True)):
+            m = at.MergeArea
+            k = (m.Row, m.Column, m.Row + m.Rows.Count - 1, m.Column + m.Columns.Count - 1)
+            if k in out[:1]:
+                break
+            out.append(k)
+    finally:
+        look.Clear()
+    return out
+
+
 def span(ws, r1, c1, r2, c2, attr, limit=500, budget=10**9) -> list[tuple[int, int, int, int]] | None:
     """找出隐藏行 / 隐藏列 / 合并单元格，对半分着查，大表也快。"""
     out, seen, stack = [], set(), [(r1, c1, r2, c2)]
+    if attr == "merge" and min(r2 - r1, c2 - c1) > 2 and box(ws, *stack[0]).MergeCells is not False \
+            and (found := _find_merged(ws, r1, c1, r2, c2, limit)) is not None:
+        # 从外面伸进来的，左上角不在这块里，查找不一定报：单看最上一行和最左一列
+        edge = (span(ws, r1, c1, r1, c2, attr, limit) if r1 > 1 else []) + (span(ws, r1, c1, r2, c1, attr, limit) if c1 > 1 else [])
+        return sorted(set(found) | set(edge))[:limit]
     while stack and len(out) < limit:
         if (budget := budget - 1) < 0:
             return None
         t, le, bo, ri = stack.pop()
         rng = box(ws, t, le, bo, ri)
         if attr == "merge":
-            v = rng.MergeCells
+            if rng.MergeCells is False:
+                continue
+            m = ws.Range(a1(t, le)).MergeArea
+            k = (m.Row, m.Column, m.Row + m.Rows.Count - 1, m.Column + m.Columns.Count - 1)
+            if k[:2] != k[2:]:  # 左上角就是合并的：记下来，接着只找它下面和右边剩下的
+                if k not in seen:
+                    seen.add(k)
+                    out.append(k)
+                if k[2] < bo:
+                    stack.append((k[2] + 1, le, bo, ri))
+                if k[3] < ri:
+                    stack.append((t, k[3] + 1, min(k[2], bo), ri))
+                continue
         else:
             v = (rng.EntireRow if attr == "row" else rng.EntireColumn).Hidden
-        if v is False:
-            continue
-        if attr != "merge" and v is True:
-            out.append((t, le, bo, ri))
-        elif t == bo and le == ri:
-            m = rng.MergeArea
-            k = (m.Row, m.Column, m.Row + m.Rows.Count - 1, m.Column + m.Columns.Count - 1)
-            if k not in seen:
-                seen.add(k)
-                out.append(k)
-        elif attr == "row" or (attr == "merge" and bo - t >= ri - le):
+            if v is False:
+                continue
+            if v is True:
+                out.append((t, le, bo, ri))
+                continue
+        if attr == "row" or (attr == "merge" and bo - t >= ri - le):
             mid = (t + bo) // 2
             stack += [(mid + 1, le, bo, ri), (t, le, mid, ri)]
         else:
@@ -136,11 +235,19 @@ def pieces(ws, r1, r2) -> list[tuple[int, int]]:
     return [tuple(x) for x in out]
 
 
+def pivot_range(pt):
+    """透视表占的区域，连筛选栏。表顶上没给筛选栏留够地方的文件，WPS 一问带筛选栏的区域就报错，只能拿到不带的。"""
+    try:
+        return pt.TableRange2
+    except com_error:
+        return pt.TableRange1
+
+
 def no_pivot(ws, hit, why):
     """hit(行1, 列1, 行2, 列2) 说这块区域碰到了透视表，就拒绝。"""
     for i in range(1, ws.PivotTables().Count + 1):
         pt = ws.PivotTables(i)
-        t = pt.TableRange2
+        t = pivot_range(pt)
         if x := hit(t.Row, t.Column, t.Row + t.Rows.Count - 1, t.Column + t.Columns.Count - 1):
             raise TableError(f"{x + ' ' if isinstance(x, str) else '这块区域'}碰到了透视表 {pt.Name}（{t.Address.replace('$', '')}），{why}")
 
@@ -173,9 +280,7 @@ def errors(wb) -> dict[str, list[str]]:
     """每张表里的公式错误，如 {'支出': ['C5 #REF!']}"""
     out = {}
     for ws in wb.Worksheets:
-        u = ws.UsedRange
-        found = [f"{a1(u.Row + i, u.Column + j)} {ERRORS[v]}"
-                 for i, row in enumerate(grid(u)) for j, v in enumerate(row) if is_error(v)]
+        found = [f"{a1(i, j)} {ERRORS[v]}" for i, row in enumerate(grid(box(ws, 1, 1, *extent(ws))), 1) for j, v in enumerate(row, 1) if is_error(v)]
         if found:
             out[ws.Name] = found
     return out
@@ -208,6 +313,54 @@ def refs(formula: str, own: str):
         yield _sheet_of(m, own), r1, c1, r2, c2, bool(m["r2"])
 
 
+_DB = re.compile(r"(?<![\w.])D(?:SUM|GET|COUNTA?|AVERAGE|MAX|MIN|PRODUCT|STDEVP?|VARP?)\(", re.I)
+
+
+def criteria(f) -> list[tuple[int, int]]:
+    """DSUM(数据, 列, 条件区) 这类函数里，条件区在公式里的起止位置。条件区多包一行空白就等于不限条件，不能跟着扩。"""
+    out = []
+    for m in _DB.finditer(f):
+        depth, commas, start, quote = 0, 0, 0, ""
+        for i in range(m.end(), len(f)):
+            ch = f[i]
+            if quote:
+                quote = "" if ch == quote else quote
+            elif ch in "\"'":
+                quote = ch
+            elif ch in "({":
+                depth += 1
+            elif ch in ")}" and depth:
+                depth -= 1
+            elif ch == ")":
+                if commas == 2:
+                    out.append((start, i))
+                break
+            elif ch == "," and not depth:
+                commas, start = commas + 1, i + 1
+    return out
+
+
+def keep_others(f, own, axis, by):
+    """公式（R1C1 写法）要搬到 by 行（列）以外的格子用：指着别的表的相对引用反着挪回来，还指原来那一格；指着本表的不动。"""
+    part = re.compile(r"^R(?:\[(-?\d+)\])?(?![\d\[])" if axis == "row" else r"(?<![\[\d])C(?:\[(-?\d+)\])?$")
+
+    def one(x):
+        n = int(x[1] or 0) + by
+        return x[0][0] + (f"[{n}]" if n else "")
+
+    def sub(m):
+        if m["str"] or _sheet_of(m, own) == own:
+            return m[0]
+        return (m["sheet"] or "") + ":".join(part.sub(one, x) for x in m["ref"].split(":"))
+    return _RC.sub(sub, f)
+
+
+def follows_other(f, own, axis) -> bool:
+    """按行号（列号）一行对一行去别的表取数，如 =明细!B3。"""
+    rel = re.compile(r"R(?:\[|C|$)" if axis == "row" else r".*C(?:\[-?\d+\])?$")
+    return any(not m["str"] and ":" not in m["ref"] and _sheet_of(m, own) != own and rel.match(m["ref"]) for m in _RC.finditer(f))
+
+
 _PART = r"(?:R(?:\[-?\d+\]|\d+)?C(?:\[-?\d+\]|\d+)?|R(?:\[-?\d+\]|\d+)|C(?:\[-?\d+\]|\d+))"
 _RC = re.compile(
     r'(?P<str>"(?:[^"]|"")*")'
@@ -221,13 +374,15 @@ def moved(f, own, target, axis, edge, count, at_end=None):
     num = re.compile(r"(?<=R)\d+" if axis == "row" else r"(?<=C)\d+")
     cross = re.compile(r"C.*" if axis == "row" else r"R(?:\[-?\d+\]|\d+)?")
 
+    fixed = criteria(f)
+
     def sub(m):
         if m["str"] or _sheet_of(m, own) != target:
             return m[0]
         ends = m["ref"].split(":")
         at = [int(n[0]) if (n := num.search(x)) else None for x in ends]
         new = [n and (n + count if n >= edge else n) for n in at]
-        if at_end is not None and len(ends) == 2 and all(re.match("R.*C", x) for x in ends):
+        if at_end is not None and len(ends) == 2 and not any(x <= m.start() < y for x, y in fixed) and all(re.match("R.*C", x) for x in ends):
             over = [x[0] if (x := cross.search(e)) else "" for e in ends]
             # 横着的一行（插列时是竖着的一列）不能扩成两行，和 stretch 一样
             if not (at[0] is not None and at[0] == at[1] and (axis == "col" or over[0] != over[1])):
@@ -250,8 +405,10 @@ def stretch(formula, own, target, axis, edge, count, at_end, home=None):
     def put(s, n):
         return ("$" if s.startswith("$") else "") + (str(n) if axis == "row" else col_name(n))
 
+    fixed = criteria(formula)
+
     def sub(m):
-        if m["str"] or not m["r2"] or _sheet_of(m, own) != target:
+        if m["str"] or not m["r2"] or _sheet_of(m, own) != target or any(x <= m.start() < y for x, y in fixed):
             return m[0]
         a, b = num(m[lo]), num(m[hi])
         # SUM(B2:B9) 是竖着加的，插列时不能扩成两列；B5:F5 是横着的一行（合计、标题、图表的系列），插行时也不能扩成两行
