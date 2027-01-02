@@ -19,7 +19,8 @@ GUIDE = """用本机 WPS 处理表格（.xlsx .xls .xlsm .et .csv）。只要是
 7. 要打印、改了版式、做了图表时，用 preview_page 看一眼页面。
 8. 改错了用 undo 退回上一步，不要关掉重来，也不要反着改回去。
 9. inspect_sheet 里有 other_tables 时，一张工作表里不止一块表：range 只写要处理的那一块。
-10. 图表、透视表、超级表、标色规则要调整时，用 change_chart、change_pivot、change_table、highlight(replace=…) 改原来的，不要删了重做。"""
+10. 图表、透视表、超级表、标色规则要调整时，用 change_chart、change_pivot、change_table、highlight(replace=…) 改原来的，不要删了重做。
+11. 同一张表要改好几处时，合成一次 fill_cells 或 write_range，连续加几行用一次 insert_rows 带上 rows，不要一格一格、一行一行地调：每调一次都要存一份档。"""
 
 
 @asynccontextmanager
