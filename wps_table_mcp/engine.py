@@ -4,7 +4,9 @@ import asyncio
 import os
 import queue
 import shutil
+import tempfile
 import threading
+import time
 import zipfile
 from concurrent.futures import Future
 from contextlib import contextmanager
@@ -17,6 +19,8 @@ from .values import TableError, use_dates
 EXTS = {".xlsx": 51, ".xlsm": 52, ".xls": 56, ".et": None}
 OLE = b"\xd0\xcf\x11\xe0"
 WRONG_PASSWORD = "\x01wps-table-mcp"  # 让带密码的文件立刻报错，而不是弹出看不见的密码框
+KEEP = "wps-table-mcp-存档-"
+STEPS = 20  # 最多能退几步
 DEAD = {-2147023174, -2147023170, -2147417848, -2147220995}  # WPS 已退出
 
 
@@ -29,6 +33,16 @@ class Book:
     ours: bool = False  # 本服务新建或另存出来的，再保存不用备份
     backed_up: str | None = None
     mac: bool = False  # 1904 日期系统
+    steps: list = field(default_factory=list)  # 每步改动之前的存档，用来退回
+    slow: bool = False  # 表太大，存一次要很久，不再留存档
+    loose: tuple | None = None  # 退回以后，WPS 里开着的是存档；这里记着原文件当时的大小和时间
+
+
+@dataclass
+class Step:
+    what: str
+    file: str | None  # None：这一步其实什么都没改
+    dirty: bool
 
 
 @dataclass
@@ -39,6 +53,32 @@ class Session:
     pid: int = 0
     job_handle: object = None
     process: object = None
+    folder: str | None = None  # 放存档的临时文件夹
+    count: int = 0
+
+
+def stamp(path: str) -> tuple | None:
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return st.st_size, st.st_mtime_ns
+
+
+def sweep():
+    """上次被强行结束、没来得及删的存档文件夹，清掉。"""
+    import pywintypes
+    import win32api
+    import win32con
+    for p in Path(tempfile.gettempdir()).glob(f"{KEEP}*-*"):
+        pid = p.name[len(KEEP):].split("-")[0]
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            win32api.CloseHandle(win32api.OpenProcess(win32con.PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid)))
+        except pywintypes.error as e:
+            if e.winerror == 87:  # 没有这个进程了
+                shutil.rmtree(p, ignore_errors=True)
 
 
 def norm(path: str) -> str:
@@ -93,17 +133,17 @@ class Engine:
         import pythoncom
         pythoncom.CoInitialize()
         while (item := s.jobs.get()) is not None:
-            fut, fn = item
+            fut, fn, what = item
             if not fut.set_running_or_notify_cancel():
                 continue
-            ctx = Ctx(self, s)
+            ctx = Ctx(self, s, what)
             try:
                 try:
                     result = fn(ctx)
                 finally:
                     ctx.resume()
             except BaseException as e:  # 原样交回给调用方
-                e.changing = ctx.changing
+                e.changing, e.undone = ctx.changing, ctx.recover() if ctx.changing else False
                 fut.set_exception(e)
             else:
                 fut.set_result(result)
@@ -120,23 +160,34 @@ class Engine:
             import win32event
             win32job.TerminateJobObject(s.job_handle, 1)
             win32event.WaitForSingleObject(s.process, 10000)  # 等它真正退出，文件才解锁
+        if s and s.folder:
+            shutil.rmtree(s.folder, ignore_errors=True)
         if s:
             s.jobs.put(None)
         return [b.path for b in s.books.values() if b.dirty] if s else []
 
-    async def run(self, fn, timeout: float = 90):
+    async def run(self, fn, timeout: float = 90, what: str = ""):
         import pywintypes
+
+        def after(e):
+            if not e.changing:
+                return ""
+            return " 这一步已经退回，前面的改动都还在。" if e.undone else " 这一步可能只做了一半，原文件没动，请 close_book(discard=true) 后重来。"
         async with self.lock:
             if self.session is None:
                 self.session = self._start()
             fut: Future = Future()
-            self.session.jobs.put((fut, fn))
+            self.session.jobs.put((fut, fn, what))
             try:
                 return await asyncio.wait_for(asyncio.wrap_future(fut), timeout)
             except asyncio.TimeoutError:
                 lost = self._kill()
                 tail = "没保存的改动已丢失：" + "、".join(lost) if lost else "没有丢失未保存的改动。"
                 raise TableError(f"WPS 超过 {timeout:.0f} 秒没有反应，已关掉后台 WPS，原文件没动。{tail}") from None
+            except TableError as e:
+                if tail := after(e) if hasattr(e, "changing") else "":
+                    raise TableError(f"{e}{tail}") from None
+                raise
             except pywintypes.com_error as e:
                 if e.hresult in DEAD:
                     lost = self._kill()
@@ -145,8 +196,7 @@ class Engine:
                     lost = self._kill()
                     raise TableError("后台 WPS 意外退出，下次操作会重新启动。" + ("没保存的改动已丢失：" + "、".join(lost) if lost else "")) from None
                 detail = (e.excepinfo and e.excepinfo[2]) or e.strerror or ""
-                raise TableError(f"WPS 拒绝了这个操作：{detail.strip()}（代码 {e.excepinfo[5] if e.excepinfo else e.hresult}）"
-                                 + ("。这一步可能只做了一半，原文件没动，请 close_book(discard=true) 后重来。" if e.changing else "")) from None
+                raise TableError(f"WPS 拒绝了这个操作：{detail.strip()}（代码 {e.excepinfo[5] if e.excepinfo else e.hresult}）。{after(e)}") from None
 
     def _alive(self) -> bool:
         import win32event
@@ -160,16 +210,114 @@ class Engine:
 class Ctx:
     """在 WPS 线程里用的操作入口。"""
 
-    def __init__(self, engine: Engine, s: Session):
-        self.engine, self.s = engine, s
+    def __init__(self, engine: Engine, s: Session, what: str = ""):
+        self.engine, self.s, self.what = engine, s, what
         self.changing = self.paused = False
+        self.kept: dict[int, tuple[Book, Step | None]] = {}
 
     def begin(self, b: Book):
-        """检查都通过、马上要动表格了。"""
+        """检查都通过、马上要动表格了：先留一份存档。"""
+        if id(b) not in self.kept:
+            self.resume()
+            self.kept[id(b)] = b, self.keep(b)
         b.dirty = self.changing = True
         if self.app.Calculation == -4105:  # 改的时候先不自动重算，不然每写一格都算一遍，公式多的表会很慢
             self.app.Calculation = -4135
             self.paused = True
+
+    def temp(self, b: Book) -> str:
+        if not self.s.folder:
+            sweep()
+            self.s.folder = tempfile.mkdtemp(prefix=f"{KEEP}{os.getpid()}-")
+        self.s.count += 1
+        d = os.path.join(self.s.folder, str(self.s.count))
+        os.mkdir(d)
+        name = os.path.basename(b.path)
+        return os.path.join(d, name if len(d) + len(name) < 200 else "表" + os.path.splitext(name)[1])  # 太长的路径 WPS 打不开
+
+    def copy(self, b: Book) -> str | None:
+        """把 WPS 里现在的样子存一份，不影响正开着的文件。存不了就算了，不耽误改表。"""
+        import pywintypes
+        try:
+            self.fits_xls(b, b.path)
+            p = self.temp(b)
+            b.wb.SaveCopyAs(p)
+        except pywintypes.com_error as e:
+            if e.hresult in DEAD:
+                raise
+            return None
+        except (TableError, OSError):
+            return None
+        return p if os.path.exists(p) else None
+
+    def keep(self, b: Book) -> Step | None:
+        if b.slow:
+            b.steps.clear()  # 这一步不留存档了，再早的也接不上
+            return None
+        t = time.monotonic()
+        p = self.copy(b)
+        b.slow = time.monotonic() - t > 8
+        if not p:
+            b.steps.clear()  # 中间缺一步，再早的也不能接着退了
+            return None
+        b.steps.append(Step(self.what, p, b.dirty))
+        self.trim(b)
+        return b.steps[-1]
+
+    def idle(self, path: str):
+        """工具跑完了但什么都没改：也记一步，免得 undo 把更早的那步退掉。"""
+        b = self.s.books.get(key(norm(path)))
+        if b and not self.kept and not b.slow:
+            b.steps.append(Step(self.what + "（没有改动）", None, b.dirty))
+            self.trim(b)
+
+    def trim(self, b: Book):
+        for old in b.steps[:-STEPS]:
+            if old.file:
+                shutil.rmtree(os.path.dirname(old.file), ignore_errors=True)
+        del b.steps[:-STEPS]
+
+    def back(self, b: Book, step: Step):
+        """换成存档里的样子。存档打不开时，换回现在的样子。"""
+        import pywintypes
+        now = self.copy(b)
+        if not now:
+            raise TableError("退回之前没能给现在的样子留底，没有动。")
+        was = b.loose or stamp(b.path)
+        b.wb.Close(False)
+        try:
+            b.wb = self.app.Workbooks.Open(step.file, 0, False, None, WRONG_PASSWORD, WRONG_PASSWORD, True)
+        except pywintypes.com_error:
+            b.wb, b.loose = self.app.Workbooks.Open(now, 0, False, None, WRONG_PASSWORD, WRONG_PASSWORD, True), was
+            raise TableError("存档打不开，没有退回，还是原来的样子。") from None
+        b.loose, b.dirty = was, step.dirty
+        del b.steps[b.steps.index(step):]
+
+    def recover(self) -> bool:
+        """这一步中途出错：自动退回到动手之前。"""
+        import pywintypes
+        try:
+            for b, step in self.kept.values():
+                if not step or step not in b.steps:
+                    return False
+                self.back(b, step)
+        except (pywintypes.com_error, TableError, AttributeError):
+            return False
+        return True
+
+    def undo(self, path: str, steps: int) -> dict:
+        b = self.book(path)
+        if not b.steps:
+            raise TableError("这个文件没有可以退回的改动。" + ("表太大，没有留存档；不要了可以 close_book(discard=true)。" if b.slow else ""))
+        if steps > len(b.steps):
+            raise TableError(f"最多能退 {len(b.steps)} 步：{'、'.join(s.what for s in reversed(b.steps))}")
+        left = len(b.steps) - steps
+        last = b.steps[left:]
+        gone = [s.what for s in reversed(last)]
+        if step := next((s for s in last if s.file), None):  # 前面没改动的几步，样子和它之前一样
+            self.back(b, step)
+        del b.steps[left:]
+        return {"undone": gone, "can_undo_more": len(b.steps), "unsaved": b.dirty}
 
     def resume(self):
         if self.paused and self.app.Workbooks.Count:
@@ -339,11 +487,23 @@ class Ctx:
             if not overwrite and not b.ours:
                 raise TableError("默认不覆盖原文件。请给 as_path 另存；用户明确要改原文件时才用 overwrite_original=true（会自动先备份）。")
             self.fits_xls(b, b.path)
+            if b.loose:  # 退回过：WPS 里开着的是存档，要存回原来的位置
+                if stamp(b.path) != b.loose:
+                    raise TableError(f"退回之后，{os.path.basename(b.path)} 又被别的程序改过，没有覆盖。请用 as_path 另存。")
+                try:
+                    with open(b.path, "r+b"):
+                        pass
+                except PermissionError:
+                    raise TableError(f"{os.path.basename(b.path)} 正被别的程序占用（多半是你在 WPS 里开着）。请先关掉再保存，或用 as_path 另存。") from None
             if not b.backed_up and not b.ours:
                 p = Path(b.path)
                 b.backed_up = str(p.with_name(f"{p.stem}.备份-{datetime.now():%Y%m%d-%H%M%S}{p.suffix}"))
                 shutil.copy2(p, b.backed_up)
-            b.wb.Save()
+            if b.loose:
+                b.wb.SaveAs(b.path, b.wb.FileFormat)
+                b.loose = None
+            else:
+                b.wb.Save()
             out = {"saved": b.path} | ({"backup": b.backed_up} if b.backed_up else {})
         else:
             dst = norm(as_path)
@@ -361,12 +521,16 @@ class Ctx:
             old = b.path
             b.wb.SaveAs(dst, fmt)
             del self.s.books[key(old)]
-            b.path, b.read_only, b.backed_up, b.ours = dst, False, None, True
+            if os.path.splitext(old)[1].lower() != ext:
+                b.steps.clear()  # 换了格式，以前的存档接不上
+            b.path, b.read_only, b.backed_up, b.ours, b.loose = dst, False, None, True, None
             self.s.books[key(dst)] = b
             out = {"saved": dst, "original_untouched": old, "next": "后面的操作请用新路径"}
         if b.path.lower().endswith((".xlsx", ".xlsm")) and not zipfile.is_zipfile(b.path):
             raise TableError(f"保存后的文件不完整：{b.path}")
         b.dirty = False
+        for s in b.steps:
+            s.dirty = True  # 硬盘上的已经是新的了，再退回就又有没保存的改动
         return out
 
     def close(self, path: str, discard: bool) -> dict:
@@ -377,5 +541,8 @@ class Ctx:
         if b.dirty and not discard:
             raise TableError("还有没保存的改动。先 save_book，或用 discard=true 放弃改动。")
         b.wb.Close(False)
+        for s in b.steps:
+            if s.file:
+                shutil.rmtree(os.path.dirname(s.file), ignore_errors=True)
         del self.s.books[key(p)]
         return {"closed": p}

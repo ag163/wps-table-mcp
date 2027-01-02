@@ -24,7 +24,14 @@ def tool(kind: str = "read", timeout: float = 120):
     def deco(fn):
         @functools.wraps(fn)
         async def run(**kw):
-            result = await engine.run(lambda ctx: fn(ctx, **kw), timeout)
+            spot = next((",".join(kw[k]) if k == "cells" else str(kw[k]) for k in ("range", "start", "before", "first", "cells", "name") if kw.get(k)), "")
+
+            def work(ctx):
+                out = fn(ctx, **kw)
+                if kind == "write" and fn.__name__ != "undo" and "path" in kw:
+                    ctx.idle(kw["path"])
+                return out
+            result = await engine.run(work, timeout, " ".join(x for x in (fn.__name__, kw.get("sheet"), spot[:40]) if x))
             png = result.pop("png", None)
             text = json.dumps(result, ensure_ascii=False, separators=(",", ":"), default=str)
             return [text, Image(data=png, format="png")] if png else text

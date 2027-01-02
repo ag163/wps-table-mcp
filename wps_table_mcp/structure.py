@@ -166,7 +166,7 @@ def change_table(ctx, path: Path_, sheet: Sheet, table: Annotated[str, Field(des
         moved = [f"{w.Name}!{a1(i, j)}" for w in b.wb.Worksheets for i, (x, y, f) in enumerate(zip(before[w.Name][0], formula_grid(w)[0], before[w.Name][1]), 1)
                  for j, (p, q, g) in enumerate(zip(x, y, f), 1) if p != q and not g]
         if not same or moved or lo.Range.Address != box(ws, r1, c1, r2, c2).Address:
-            raise TableError("改范围后内容或公式变了，请 close_book(discard=true) 放弃这次改动。")
+            raise TableError("改范围后内容或公式变了。")
     if style is not None:
         lo.TableStyle = style
         if style and style_of(lo) != style:
@@ -197,7 +197,7 @@ def remove_table(ctx, path: Path_, sheet: Sheet, table: Annotated[str, Field(des
     lo.Unlist()
     ctx.calc()
     if grid(ws.UsedRange) != before:
-        raise TableError("去掉超级表后结果变了，请 close_book(discard=true) 放弃这次改动。")
+        raise TableError("去掉超级表后结果变了。")
     out = {"removed": table, "range": area.replace("$", "")}
     if delete_data:
         gone, bad = [[from_wps(v) for v in row] for row in grid(ws.Range(area))], errors(b.wb)
@@ -284,7 +284,7 @@ def name_range(ctx, path: Path_, sheet: Sheet, range: Annotated[str, Field(descr
     have = find_name(b.wb, full)
     got = str(have.RefersToRange.Address) if have else None
     if got != box(ws, r1, c1, r2, c2).Address:
-        raise TableError("名称没有设对，请 close_book(discard=true) 放弃这次改动。")
+        raise TableError("名称没有设对。")
     return {"name": have.Name, "refers_to": f"{sheet}!{addr((r1, c1, r2, c2))}"} | ({"was": old, "used_by": few(users(b.wb, full))} if old else {}) | {"unsaved": True}
 
 

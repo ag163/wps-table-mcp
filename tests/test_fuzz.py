@@ -154,6 +154,7 @@ async def random_ops():
         for _ in range(14):
             n, kw = len(body), dict(path=p, sheet="表")
             op = rnd.choice(["insert", "insert", "delete", "sort", "fill", "col", "clear", "clear", "block", "filter", "delcol"])
+            old = [list(x) for x in body]
             if op == "insert":
                 m, at = rnd.randint(1, 4), rnd.randint(0, n)
                 new = [[f"N{rnd.randint(0, 9999)}", rnd.choice("甲乙丙丁"), rnd.randint(-999, 9999) / 4, rnd.randint(0, 9)] + [None] * (len(cols) - 4) for _ in range(m)]
@@ -215,6 +216,13 @@ async def random_ops():
             if "ERR" in r or "new_errors" in r:
                 bad.append((k, log[-4:], r))
                 break
+            if op in ("insert", "delete", "sort", "fill", "clear", "block") and rnd.random() < .3:  # 改完又退回
+                r = await c("undo", path=p)
+                body = old
+                log.append("undo")
+                if "ERR" in r:
+                    bad.append((k, log[-4:], r))
+                    break
             got = openpyxl_rows(await rows_of(p, len(body), len(cols)))
             if got != [list(x) for x in body]:
                 i = next((i for i, (a, b) in enumerate(zip(got, body)) if a != list(b)), -1)

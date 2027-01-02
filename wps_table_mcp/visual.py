@@ -322,7 +322,7 @@ def change_chart(ctx, path: Path_, sheet: Sheet, chart: Annotated[str, Field(des
             raise TableError("图表类型没有换成功。")
         export(ch, image)
     except TableError as e:
-        raise TableError(f"{e} 图表可能只改了一半，请 close_book(discard=true) 放弃这次改动。") from None
+        raise TableError(f"{e} 图表可能只改了一半。") from None
     return chart_info(co) | ({"image": image} if image else {}) | ({"notes": notes} if notes else {}) | {"unsaved": True}
 
 
@@ -633,7 +633,7 @@ def change_pivot(ctx, path: Path_, sheet: Sheet, pivot: Annotated[str, Field(des
         try:
             pt, check = plan.build(sheet, old[0], old[1], pivot, nf)
         except TableError as e:
-            raise TableError(f"{e} 旧的透视表已经清掉，请 close_book(discard=true) 放弃这次改动。") from None
+            raise TableError(f"{e} 旧的透视表已经清掉。") from None
         if style:
             pt.TableStyle2 = style
         widen(pt)
@@ -660,7 +660,7 @@ def delete_pivot(ctx, path: Path_, sheet: Sheet, pivot: Annotated[str, Field(des
     pt.TableRange2.Clear()
     ctx.calc()
     if pivot in [p.Name for p in pivots(ws)]:
-        raise TableError("没有删掉，请 close_book(discard=true) 放弃这次改动。")
+        raise TableError("没有删掉。")
     return {"deleted": pivot, "range": addr(area), "was_used_by": few(used), "left": [p.Name for p in pivots(ws)], "unsaved": True}
 
 
@@ -890,7 +890,7 @@ def remove_highlight(ctx, path: Path_, sheet: Sheet, range: Rng | None = None,
         ctx.begin(b)
         fc.Delete()
         if ws.Cells.FormatConditions.Count != n - 1:
-            raise TableError("没有去掉，请 close_book(discard=true) 放弃这次改动。")
+            raise TableError("没有去掉。")
         return {"removed": 1, "rule": what, "left_in_sheet": highlights(ws), "note": "后面规则的编号往前补了一位", "unsaved": True}
     rng = box(ws, *parse_range(range, *extent(ws)))
     n = rng.FormatConditions.Count

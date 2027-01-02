@@ -197,7 +197,7 @@ def import_csv(ctx, csv_path: Annotated[str, Field(description="CSV、TXT，或�
     else:
         back, diff = [], []
     if diff:
-        raise TableError(f"导入后有 {len(diff)} 格和 CSV 不一样（如 {'、'.join(diff[:10])}），请 close_book(discard=true) 放弃。")
+        raise TableError(f"导入后有 {len(diff)} 格和 CSV 不一样（如 {'、'.join(diff[:10])}）。")
     ws.UsedRange.EntireColumn.AutoFit()
     out = {"path": p, "sheet": sheet, "encoding": enc, "rows": len(body), "columns": {}, "check": f"{len(body)} 行 × {width} 列逐格核对一致"}
     for c, kind in enumerate(kinds, 1):
@@ -214,6 +214,7 @@ def import_csv(ctx, csv_path: Annotated[str, Field(description="CSV、TXT，或�
     if is_new:
         b.wb.Save()
         b.dirty = False
+        b.steps.clear()  # 新文件，导入之前是空的，没什么可退
     else:
         out["unsaved"] = True
     return out

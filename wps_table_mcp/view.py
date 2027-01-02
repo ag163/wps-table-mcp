@@ -35,7 +35,7 @@ def clear_range(ctx, path: Path_, sheet: Sheet, range: Rng,
         for x, y in pieces(ws, r1, r2):
             box(ws, x, c1, y, c2).ClearFormats()
         if grid(rng, "Formula") != fs:
-            raise TableError("清格式后内容变了，请 close_book(discard=true) 放弃这次改动。")
+            raise TableError("清格式后内容变了。")
         out = {"formats_cleared": addr((r1, c1, r2, c2))}
         if merged:
             out["unmerged"] = few(merged)
@@ -57,7 +57,7 @@ def clear_range(ctx, path: Path_, sheet: Sheet, range: Rng,
         part.ClearContents() if what == "contents" else part.Clear()
     ctx.calc()
     if any(v is not None for row in grid(rng) for v in row):
-        raise TableError("有些格子没有清掉，请 close_book(discard=true) 放弃这次改动。")
+        raise TableError("有些格子没有清掉。")
     out = {"cleared": len(gone), "content": few(gone, 40)} | ({"also_cleared": "格式、下拉选项、批注"} if what == "all" else {})
     if h := hidden_rows(ws, r1, r2):
         out["hidden_rows_cleared"] = runs(h)
@@ -333,7 +333,7 @@ def set_dropdown(ctx, path: Path_, sheet: Sheet, range: Rng,
         if first.Type != 3 or not first.Formula1:
             raise TableError("下拉没有设成功")
     if grid(rng, "Formula") != old:
-        raise TableError("设下拉后内容变了，请 close_book(discard=true) 放弃这次改动。")
+        raise TableError("设下拉后内容变了。")
     out = {"range": addr((r1, c1, r2, c2)), "dropdown": "已去掉" if remove else few(items, 20)}
     if not remove:
         vals, shown = grid(rng), grid(rng, "Value")
@@ -416,7 +416,7 @@ def limit_input(ctx, path: Path_, sheet: Sheet, range: Rng,
         try:
             rng.Validation.Add(*args)
         except pywintypes.com_error:
-            raise TableError(f"WPS 不接受这个条件：{f1}{' ~ ' + f2 if f2 else ''}。原来的限制已经去掉，请改好再设，或 close_book(discard=true) 放弃。") from None
+            raise TableError(f"WPS 不接受这个条件：{f1}{' ~ ' + f2 if f2 else ''}。") from None
         v = rng.Validation
         v.IgnoreBlank, v.ShowError = True, True
         hints(v, prompt, message)
@@ -424,7 +424,7 @@ def limit_input(ctx, path: Path_, sheet: Sheet, range: Rng,
     if v.Type != code or op and v.Operator != LIMIT_OPS[op]:
         raise TableError("填写限制没有设成功")
     if grid(rng, "Formula") != old:
-        raise TableError("设限制后内容变了，请 close_book(discard=true) 放弃这次改动。")
+        raise TableError("设限制后内容变了。")
     vals, shown = grid(rng), grid(rng, "Value")
     filled = [(r1 + i, c1 + j, x, shown[i][j]) for i, row in enumerate(vals) for j, x in enumerate(row) if x not in (None, "")]
     out = {"range": addr((r1, c1, r2, c2)), "limit": describe(v)}

@@ -15,6 +15,7 @@ from .grid import (TOTAL, addr, box, check_name, column_of, errors, extent, few,
                    crosses, moved, new_errors, no_pivot, pieces, refs, runs, span, stretch, titles)
 from .registry import Path_, Rng, Row, Sheet, tool
 from .values import (ERRORS, TableError, a1, col_index, col_name, from_wps, is_id_column, parse_date, parse_number, parse_range, plain, to_cell)
+from .layout import parts
 from .structure import names, tables
 from .view import dropdowns
 from .visual import objects, pivots
@@ -77,37 +78,48 @@ def create_book(ctx, path: Path_, sheet: Annotated[str, Field(description="第�
 @tool()
 def inspect_sheet(ctx, path: Path_, sheet: Sheet,
                   header_row: Annotated[int | None, Field(description="标题在第几行；不写就自动猜")] = None) -> dict:
-    """体检一张工作表：标题行、每列是什么内容、隐藏行列、合并单元格、公式错误、数字存成文本、合计漏行。改表之前先看一遍。"""
+    """体检一张工作表：有几块表、标题在哪几行、每列是什么内容、隐藏行列、合并单元格、公式错误、数字存成文本、合计漏行。改表之前先看一遍。"""
     b, ws = ctx.sheet(path, sheet)
     last_r, last_c = extent(ws)
     vals, fs = formula_grid(ws)
     shown = grid(box(ws, 1, 1, last_r, last_c), "Value")
-    if header_row is None:
-        width = [sum(isinstance(v, str) and bool(v.strip()) for v in row) for row in vals[:20]]
-        header_row = width.index(max(width)) + 1 if any(width) else 1
-    out = {"sheet": sheet, "used": f"A1:{a1(last_r, last_c)}", "header_row": header_row}
-    cols, heads = {}, titles(ws, header_row, 1, last_c) if header_row <= last_r else [None] * last_c
-    for c in range(last_c):
-        kinds, odd, texts = Counter(), [], []
-        for r in range(header_row, last_r):
-            v = vals[r][c]
-            if v is None or v == "":
-                continue
-            if fs[r][c]:
-                kinds["公式"] += 1
-            elif isinstance(v, str):
-                kinds["文本"] += 1
-                texts.append(v)
-                if parse_number(v):
-                    odd.append(a1(r + 1, c + 1))
-            else:
-                kinds["日期" if isinstance(shown[r][c], datetime) else "数字"] += 1
-        head = heads[c]
-        if kinds or head:
-            cols[col_name(c + 1)] = {"title": from_wps(head)} | dict(kinds)
-            if odd and not is_id_column([head], texts):
-                cols[col_name(c + 1)]["数字存成文本"] = few(odd, 5)
-    out["columns"] = cols
+    found = parts(vals, fs, ws, header_row and header_row - 1)
+
+    def columns(p):
+        cols, heads = {}, titles(ws, p.head + 1, p.left + 1, p.right + 1)
+        for c, head in enumerate(heads, p.left):
+            kinds, odd, texts = Counter(), [], []
+            for r in range(p.head + 1, p.bottom + 1):
+                v = vals[r][c]
+                if v is None or v == "":
+                    continue
+                if fs[r][c]:
+                    kinds["公式"] += 1
+                elif isinstance(v, str):
+                    kinds["文本"] += 1
+                    texts.append(v)
+                    if parse_number(v):
+                        odd.append(a1(r + 1, c + 1))
+                else:
+                    kinds["日期" if isinstance(shown[r][c], datetime) else "数字"] += 1
+            head = p.names.get(c) if head in (None, "") else from_wps(head, shown[p.head][c])
+            if kinds or head or c in p.groups:
+                cols[col_name(c + 1)] = {"title": head} | ({"group": p.groups[c]} if c in p.groups else {}) | dict(kinds)
+                if odd and not is_id_column([head], texts):
+                    cols[col_name(c + 1)]["数字存成文本"] = few(odd, 5)
+        return ({"header_rows": f"{p.first + 1}-{p.head + 1}"} if p.first < p.head else {}) | {"columns": cols}
+
+    main, *others = found
+    out = {"sheet": sheet, "used": f"A1:{a1(last_r, last_c)}", "header_row": main.head + 1}
+    if others:
+        out["range"] = addr((main.first + 1, main.left + 1, main.bottom + 1, main.right + 1))
+    out |= columns(main)
+    if others:
+        out["other_tables"] = [({"title": p.title} if p.title else {}) | {"range": addr((p.first + 1, p.left + 1, p.bottom + 1, p.right + 1)), "header_row": p.head + 1} | columns(p)
+                               for p in others[:10]]
+        if len(others) > 10:
+            out["other_tables_more"] = f"还有 {len(others) - 10} 块：" + "、".join(few([addr((p.head + 1, p.left + 1, p.bottom + 1, p.right + 1)) for p in others[10:]], 20))
+        out["note"] = "这张工作表里不止一块表，每块的范围和标题行分开看；排序、筛选、汇总时 range 只写要处理的那一块"
     if h := hidden_rows(ws, 1, last_r):
         out["hidden_rows"] = runs(h)
     if h := span(ws, 1, 1, 1, last_c, "col"):
@@ -446,7 +458,7 @@ def shift(ws, axis, first, last, act):
     except com_error as e:
         at, err = far, e
     if at not in (far, far + last - first + 1, far - (last - first + 1)):
-        raise TableError(f"WPS 只动了{line_text(axis, first, last - first + 1)}里的一部分，请 close_book(discard=true) 放弃这次改动。")
+        raise TableError(f"WPS 只动了{line_text(axis, first, last - first + 1)}里的一部分。")
     if at == far:
         no_pivot(ws, lambda t, le, bo, ri: (t <= last and first <= bo) if axis == "row" else (le <= last and first <= ri),
                  "WPS 不让从它中间插入或删除，表没有动。请先 delete_pivot，再用 create_pivot 建到单独的工作表。")
@@ -686,7 +698,7 @@ def delete(ctx, path, sheet, axis, first, last):
         except TableError as e:
             if y == last:
                 raise
-            raise TableError(f"{e} 前面已经删了一部分，请 close_book(discard=true) 放弃这次改动。") from None
+            raise TableError(f"{e}") from None
     fixed = []
     for k, f in enumerate(down, 1):
         if f and k <= len(up) and up[k - 1] == f:
@@ -702,7 +714,7 @@ def delete(ctx, path, sheet, axis, first, last):
         out["formulas_reconnected"] = few(fixed)
     if e := new_errors(before_err, errors(b.wb)):
         out["new_errors"] = e
-        out["warning"] = "删掉的内容还被别的公式引用着，出现了新错误。告诉用户，或 close_book(discard=true) 放弃这次改动。"
+        out["warning"] = "删掉的内容还被别的公式引用着，出现了新错误。告诉用户；不该删的话用 undo 退回。"
     out["unsaved"] = True
     return out
 
@@ -818,7 +830,7 @@ def sort_range(ctx, path: Path_, sheet: Sheet, range: Annotated[str, Field(descr
     ctx.calc()
     now = grid(rng)
     if Counter(tuple(row) for row in now) != old:
-        raise TableError("排序后的数据和排序前对不上，请 close_book(discard=true) 放弃这次改动。")
+        raise TableError("排序后的数据和排序前对不上。")
     keys_now = [[from_wps(row[c - c1]) for c, _ in order] for row in now]
     out = {"sorted_rows": len(now), "check": "排序前后每一行都在，内容一致", "first": keys_now[:5], "last": keys_now[-3:]}
     if hid:
@@ -1030,7 +1042,7 @@ def format_range(ctx, path: Path_, sheet: Sheet, range: Rng,
             else:
                 part.RowHeight = row_height
     if grid(rng, "Formula") != old:
-        raise TableError("改格式后内容变了，请 close_book(discard=true) 放弃这次改动。")
+        raise TableError("改格式后内容变了。")
     return {"formatted": addr((r1, c1, r2, c2)), "sample": rng.Cells(1, 1).Text} | ({"kept_hidden": f"{'、'.join(few(kept, 10))} 是隐藏的，没有动"} if kept else {}) | {"unsaved": True}
 
 
@@ -1047,6 +1059,12 @@ def save_book(ctx, path: Path_,
     if e := errors(ctx.book(out["saved"]).wb):
         out["formula_errors"] = {k: few(v) for k, v in e.items()}
     return out | {"bytes": os.path.getsize(out["saved"])}
+
+
+@tool("write", 300)
+def undo(ctx, path: Path_, steps: Annotated[int, Field(description="退几步", ge=1, le=20)] = 1) -> dict:
+    """撤销最近的改动，退回到那一步之前，更早的改动都还在。只退后台的表；已经存进文件的，退回后要再 save_book 才会改文件。"""
+    return ctx.undo(path, steps)
 
 
 @tool()

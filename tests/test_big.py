@@ -185,14 +185,17 @@ async def matching():
         for i, (k, v) in enumerate(t.items()):
             ws.append([k, f"{v:,.2f}" if name == "乙" else v, f"{i:06d}"])
         wb.save(W / f"{name}.xlsx")
+        if name == "甲":
+            for i in range(3, 6000, 2):
+                ws.row_dimensions[i].hidden = True
+            wb.save(W / "隔行.xlsx")
     r = await c("fix_text_numbers", path=W / "乙.xlsx", sheet="表", range=f"B2:C{len(b) + 1}")
     ok("2 万个文本数字转换，编号不动", r.get("converted") == len(b) and abs(r["sum_of_converted"] - sum(b.values())) < 1e-6, r)
     side = lambda x, t: {"path": str(W / f"{x}.xlsx"), "sheet": "表", "range": f"A1:B{len(t) + 1}", "keys": ["姓名"], "amount": "金额"}  # noqa: E731
     r = await c("reconcile", a=side("甲", a), b=side("乙", b))
     diff = sum(k in b and b[k] != v for k, v in a.items())
     ok("对账", r.get("same") == sum(k in b and b[k] == v for k, v in a.items()) and f"共 {diff} 处" in str(r["different(名称,甲,乙,差)"][-1]) and r["only_in_乙"][0][0] == "外聘", r)
-    await engine.run(lambda x: [setattr(x.sheet(str(W / "甲.xlsx"), "表")[1].Range(f"{i}:{i}").EntireRow, "Hidden", True) for i in range(3, 6000, 2)] and None)
-    r = await c("inspect_sheet", path=W / "甲.xlsx", sheet="表")
+    r = await c("inspect_sheet", path=W / "隔行.xlsx", sheet="表")
     ok("隔行隐藏也列得出", len(r.get("hidden_rows", [])) == 2999, len(r.get("hidden_rows", [])))
 
 

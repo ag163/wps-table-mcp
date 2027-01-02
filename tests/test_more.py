@@ -489,8 +489,168 @@ async def shares():
     ok("对账：只差空格的名字提醒", r.get("look_alike", {}).get("names") == ["「张 三」和「张三」"], r)
 
 
+async def layouts():
+    """一张工作表里几块表、两层表头，都要认出来；只有一块的别硬拆"""
+    async def look(name, rows, more=None, **kw):
+        r = await c("inspect_sheet", path=book(f"样{name}.xlsx", rows, more), sheet=S, **kw)
+        cols = {k: (v.get("group", ""), v["title"]) for k, v in r.get("columns", {}).items()}
+        return r, cols, [(t.get("title"), t["range"], t["header_row"]) for t in r.get("other_tables", [])]
+
+    def merge(*a):
+        return lambda wb: [wb[S].merge_cells(x) for x in a]
+    top = [["3月经费"], ["部门", "收入", None, "支出", None, "结余"], [None, "拨款", "其他", "人员", "公用", None], ["教务", 1, 2, 3, 4, "=B4+C4"], ["总务", 1, 2, 3, 4, "=B5+C5"], ["合计", "=SUM(B4:B5)"]]
+    want = {"A": ("", "部门"), "B": ("收入", "拨款"), "C": ("收入", "其他"), "D": ("支出", "人员"), "E": ("支出", "公用"), "F": ("", "结余")}
+    for name, more in (("合并", merge("A1:F1", "A2:A3", "B2:C2", "D2:E2", "F2:F3")), ("没合并", None)):
+        r, cols, others = await look("两层" + name, top, more)
+        ok(f"两层表头（{name}）", cols == want and r["header_row"] == 3 and r["header_rows"] == "2-3" and not others and "range" not in r, r)
+    r, cols, others = await look("三层", [["部门", "全年", None, None, None], [None, "上半年", None, "下半年", None], [None, "预算", "实际", "预算", "实际"], ["甲", 1, 2, 3, 4], ["乙", 1, 2, 3, 4]], merge("A1:A3", "B1:E1", "B2:C2", "D2:E2"))
+    ok("三层表头", r["header_rows"] == "1-3" and cols["A"] == ("", "部门") and cols["D"] == ("全年/下半年", "预算"), r)
+    r, cols, others = await look("天数", [["用餐表"], ["序号", "姓名", "用餐情况（单位：次）", None, None, None, "合计"], [None, None, 1, 2, datetime(2026, 3, 3), None, None], [1, "甲", 1, 0, 1, None, "=SUM(C4:E4)"], [2, "乙", 1, 1, 1, None, "=SUM(C5:E5)"]],
+                                 merge("A1:G1", "A2:A3", "B2:B3", "C2:F2", "G2:G3"))
+    ok("下层是 1、2 号这种数字和日期", r["header_row"] == 3 and cols["C"] == ("用餐情况（单位：次）", 1) and cols["E"][1] == "2026-03-03" and cols["B"] == ("", "姓名") and r["columns"]["C"]["数字"] == 2, r)
+
+    loan = [["附：借款明细"], ["姓名", "日期", "金额"], ["李四", "2026-03-01", 500], ["小计", None, "=SUM(C10:C10)"]]
+    r, cols, others = await look("上下", top + [[]] + loan, merge("A2:A3", "B2:C2", "D2:E2", "F2:F3"))
+    ok("上下两块表", r["range"] == "A2:F6" and others == [("附：借款明细", "A9:C11", 9)] and r["columns"]["A"]["文本"] == 3 and r["other_tables"][0]["columns"]["C"] == {"title": "金额", "数字": 1, "公式": 1}, r)
+    r, cols, others = await look("紧挨", [["部门", "金额"], ["甲", 1], ["合计", "=SUM(B2:B2)"], ["二、支出"], ["项目", "金额", "经手"], ["纸", 2, "张"], ["笔", 3, "李"]])
+    ok("中间没空行也分得开", r["range"] == "A1:B3" and others == [("二、支出", "A5:C7", 5)], r)
+    r, cols, others = await look("左右", [["部门", "金额", None, "科目", "预算"], ["甲", 1, None, "办公", 9], ["乙", 2, None, "水电", 8], ["丙", 3]])
+    ok("左右两块表", r["range"] == "A1:B4" and others == [(None, "D1:E3", 1)], r)
+    r, cols, others = await look("田字", [["部门", "金额", None, "科目", "预算"], ["甲", 1, None, "办公", 9], ["乙", 2, None, "水电", 8], [], ["姓名", "班级", "电话", "次数", "钱"], ["丁", "3-1", "x", 1, 2], ["戊", "3-2", "y", 1, 2]])
+    ok("上面左右两块、下面一块", r["range"] == "A1:B3" and [x[1] for x in others] == ["D1:E3", "A5:E7"], r)
+    r, cols, others = await look("每页重复", [["姓名", "班级"], ["甲", "3-1"], ["乙", "3-2"], [], ["姓名", "班级"], ["丙", "3-3"], ["丁", "3-4"]])
+    ok("全是字、标题重复的两段", r["range"] == "A1:B3" and [x[1] for x in others] == ["A5:B7"], r)
+    r, cols, others = await look("指定", top + [[]] + loan, header_row=9)
+    ok("指定标题行就以那块为主", r["header_row"] == 9 and r["range"] == "A9:C11" and cols["C"] == ("", "金额"), r)
+
+    one = {"空行": [["部门", "经手", "金额"], ["甲", "张", 1], [], ["乙", "李", None], ["丙", "王", 3], [], ["丁", "赵", 4]],
+           "空列": [["部门", "预算", None, "实际", "差额"], ["甲", 1, None, 2, "=B2-D2"], ["乙", 1, None, 2, "=B3-D3"]],
+           "分部门小计": [["部门", "项目", "金额"], ["教务处"], ["教务", "纸", 1], ["小计", None, "=SUM(C3:C3)"], ["总务处"], ["总务", "灯", 2], ["小计", None, "=SUM(C6:C6)"], ["合计", None, "=C4+C7"]],
+           "表头上面有说明": [["3月明细表"], ["单位：某某小学", None, "日期：3月"], ["部门", "项目", "金额"], ["甲", "纸", 1], ["乙", "笔", 2]],
+           "表尾签字": [["部门", "项目", "金额"], ["甲", "纸", 1], ["合计", None, "=SUM(C2:C2)"], [], ["制表：张三", "审核：李四", "日期：3月"]],
+           "备注": [["部门", "项目", "金额"], ["甲", "纸", 1], ["乙", "笔", 2], ["注：以上含税"]],
+           "电话": [["姓名", "联系方式", None], ["甲", "138", "qq"], ["乙", "139", "微信"]]}
+    for name, rows in one.items():
+        r, cols, others = await look("一块" + name, rows, merge("B1:C1") if name == "电话" else None)
+        head = 3 if name == "表头上面有说明" else 1
+        ok(f"只有一块表的不拆（{name}）", not others and "range" not in r and "header_rows" not in r and r["header_row"] == head and not any(g for g, _ in cols.values()), r)
+
+
+async def undoing():
+    """退回一步、做到一半出错自动退回、退回后保存"""
+    async def state(p):
+        return [(await c("read_range", path=p, sheet=S, range="A1:F12", formulas=True))["rows"], {k: v for k, v in (await c("inspect_sheet", path=p, sheet=S)).items()}]
+    rows = [*ROWS, ["合计", None, "=SUM(C2:C6)", "=SUM(D2:D6)"]]
+    for ext in (".xlsx", ".xls", ".xlsm"):
+        p = book(f"退{ext[1:]}.xlsx", rows)
+        kw = dict(path=p, sheet=S)
+        for tool, a in (("add_chart", dict(range="A1:D6", labels="部门", values=["金额"], title="图", at="H2")), ("highlight", dict(range="C2:C6", when={"op": ">", "value": 500})), ("set_dropdown", dict(range="B2:B6", options=["1月", "2月"]))):
+            r = await c(tool, **kw, **a)
+            ok(f"备料 {tool}{ext}", "ERR" not in r, r)
+        if ext != ".xlsx":
+            q = W / f"退{ext[1:]}{ext}"
+            await c("save_book", path=p, as_path=q)
+            p = q
+        else:
+            await c("save_book", path=p, overwrite_original=True)
+        await c("close_book", path=p)
+        kw["path"] = p
+        raw = p.read_bytes()
+        s0 = await state(p)
+        await c("insert_rows", **kw, before=4, rows=[["新", "1月", 7, 1]])
+        s1 = await state(p)
+        await c("sort_range", **kw, range="A1:D7", keys=[{"column": "金额"}])
+        await c("delete_columns", **kw, first="B", last="B")
+        r = await c("undo", path=p, steps=2)
+        ok(f"退两步，回到加行之后{ext}", await state(p) == s1 and r["can_undo_more"] == 1 and r["unsaved"] and r["undone"][0].startswith("delete_columns"), r)
+        r = await c("undo", path=p)
+        ok(f"再退一步，和刚打开时一样，也不算有改动{ext}", await state(p) == s0 and not r["unsaved"] and "ERR" in await c("undo", path=p) and p.read_bytes() == raw, r)
+        await c("fill_cells", **kw, cells={"C2": 9999})
+        await c("fill_cells", **kw, cells={"C3": 8888})
+        await c("undo", path=p)
+        r = await c("save_book", path=p, overwrite_original=True)
+        ok(f"退回以后存回原文件，先备份{ext}", Path(r["saved"]).samefile(p) and Path(r["backup"]).read_bytes() == raw and p.read_bytes()[:2] == raw[:2], r)
+        r = [await c("close_book", path=p), await c("read_range", **kw, range="C2:C3")]
+        ok(f"重新打开，只有没退掉的改动{ext}", list(r[1]["rows"].values()) == [[9999], [800]], r)
+        i = await c("inspect_sheet", **kw)
+        ok(f"图表、标色、下拉都在{ext}", i.get("charts") and i.get("highlights") and i.get("dropdowns") and {k: v for k, v in i.items() if k != "columns"} == {k: v for k, v in s0[1].items() if k != "columns"}, [i, s0[1]])
+
+    p = book("存后退.xlsx", rows)
+    kw = dict(path=p, sheet=S)
+    await c("fill_cells", **kw, cells={"C2": 1})
+    q = W / "存后退-新.xlsx"
+    await c("save_book", path=p, as_path=q)
+    r = await c("undo", path=q)
+    ok("另存以后还能退，并提醒没保存", r.get("unsaved") is True and "ERR" in await c("close_book", path=q), r)
+    await c("save_book", path=q)
+    ok("再存，新文件是退回后的样子，原文件没动", openpyxl.load_workbook(q)[S]["C2"].value == 1200.5 == openpyxl.load_workbook(p)[S]["C2"].value)
+    await c("fill_cells", path=q, sheet=S, cells={"C2": 2})
+    await c("fill_cells", path=q, sheet=S, cells={"C3": 2})
+    await c("undo", path=q)
+    wb = openpyxl.load_workbook(q)
+    wb[S]["A1"] = "别人改的"
+    wb.save(q)
+    r = await c("save_book", path=q)
+    ok("退回后文件又被别人改过，不覆盖", "没有覆盖" in r.get("ERR", "") and openpyxl.load_workbook(q)[S]["A1"].value == "别人改的", r)
+    r = await c("undo", path=q, steps=5)
+    ok("退的步数太多时说清楚", "最多能退 1 步" in r.get("ERR", ""), r)
+
+    p = book("空步.xlsx", [*rows, [None]])
+    kw = dict(path=p, sheet=S)
+    await c("fill_cells", **kw, cells={"C2": 5})
+    for _ in range(2):
+        r = await c("clear_range", **kw, range="F1:F3")
+    a = await c("undo", path=p)
+    b = await c("read_range", **kw, range="C2:C2")
+    ok("上一步其实没改到东西，退一步不会把更早的也退掉", "没有改动" in str(a.get("undone")) and a["can_undo_more"] == 2 and b["rows"]["2"] == [5], [r, a, b])
+    a = await c("undo", path=p, steps=2)
+    b = await c("read_range", **kw, range="C2:C2")
+    ok("连着空步一起退也对", a["can_undo_more"] == 0 and not a["unsaved"] and b["rows"]["2"] == [1200.5], [a, b])
+    await c("clear_range", **kw, range="F1:F3")
+    await c("fill_cells", **kw, cells={"C2": 6})
+    await c("fill_cells", **kw, cells={"C2": 7})
+    a = await c("undo", path=p, steps=3)
+    b = await c("read_range", **kw, range="C2:C2")
+    ok("空步在最前面也对", a["can_undo_more"] == 0 and b["rows"]["2"] == [1200.5], [a, b])
+
+    await engine.run(lambda x: setattr(x.book(str(p)), "slow", True))
+    await c("fill_cells", **kw, cells={"C2": 8})
+    r = await c("undo", path=p)
+    ok("表太大不留存档时，说清楚不能退，不乱退", "没有留存档" in r.get("ERR", ""), r)
+
+    import pywintypes
+    p = book("半途.xlsx", rows)
+    kw = dict(path=p, sheet=S)
+    await c("fill_cells", **kw, cells={"C2": 5})
+    was = await state(p)
+    for name, err in (("WPS 报错", pywintypes.com_error(-2147352567, "坏", (0, "", "坏", "", 0, -2146827284), None)), ("核对不上", TableError("对不上。")), ("程序出错", KeyError("x"))):
+        def boom(*a, _e=err, **k):
+            raise _e
+        old, edit.match_borders = edit.match_borders, boom
+        try:
+            r = await c("insert_rows", **kw, before=3, rows=[["新", None, 1]])
+        except KeyError:
+            r = {"ERR": "已经退回"}
+        except pywintypes.com_error as e:
+            r = {"ERR": f"没翻译 {e}"}
+        edit.match_borders = old
+        ok(f"插到一半{name}：自动退回，前面的改动还在", "已经退回" in r.get("ERR", "") and await state(p) == was, [r, was])
+    r = await c("insert_rows", **kw, before=3, rows=[["新", None, 1]])
+    ok("退回后能接着改", "ERR" not in r and (await c("undo", path=p))["can_undo_more"] == 1, r)
+    folder = Path(engine.session.folder)
+    dead = folder.parent / "wps-table-mcp-存档-99999999-x"
+    dead.mkdir(exist_ok=True)
+    n = len(list(folder.iterdir()))
+    await c("close_book", path=p, discard=True)
+    from wps_table_mcp.engine import sweep
+    sweep()
+    ok("关掉就删存档；上次没删干净的也清掉，正在用的不碰", len(list(folder.iterdir())) < n and not dead.exists() and folder.exists(), [n, folder])
+    engine.shutdown()
+    ok("退出后不留存档", not folder.exists(), folder)
+
+
 async def main():
-    for t in (limits, looks, charts, pivots, colours, tables, scoped, traps, mixed, stars, shares):
+    for t in (limits, looks, charts, pivots, colours, tables, scoped, traps, mixed, stars, shares, layouts, undoing):
         if len(sys.argv) > 1 and t.__name__ not in sys.argv[1:]:
             continue
         t0 = time.time()
